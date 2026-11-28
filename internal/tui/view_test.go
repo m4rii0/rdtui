@@ -166,7 +166,9 @@ func TestFootersMentionManagedDownload(t *testing.T) {
 	if got := ansi.Strip(renderView(m)); !strings.Contains(got, "d download") {
 		t.Fatalf("main view = %q, want managed download hint", got)
 	}
-	m.mode, m.detail = modeDetail, &models.TorrentInfo{ID: "a", Status: "downloaded"}
+	m.mode, m.detail = modeDetail, &models.TorrentInfo{
+		Torrent: models.Torrent{ID: "a", Status: "downloaded"},
+	}
 	if got := ansi.Strip(renderView(m)); !strings.Contains(got, "d download") {
 		t.Fatalf("detail view = %q, want managed download hint", got)
 	}

@@ -59,7 +59,9 @@ func TestReopenedTransferDeletesItsAdmittedSource(t *testing.T) {
 		}})
 	for _, source := range []string{"A", "B"} {
 		m.mode = modeDetail
-		m.detail = &models.TorrentInfo{ID: source, Status: "downloaded", Links: []string{source}}
+		m.detail = &models.TorrentInfo{
+			Torrent: models.Torrent{ID: source, Status: "downloaded", Links: []string{source}},
+		}
 		next, resolve := uxRune(m, 'd')
 		prepared, start := next.Update(resolve())
 		started, poll := prepared.Update(start())
@@ -123,7 +125,9 @@ func testStandaloneOverwriteAfterDialog(t *testing.T, dialog mode) {
 	m := NewModel(Dependencies{Runtime: newTestRuntime(t), Downloads: downloads,
 		PrepareDownload: func(context.Context, models.DownloadTarget) (app.PreparedDownload, error) { return p, nil }})
 	m.torrents = []models.Torrent{{ID: "A", Status: "downloaded"}}
-	m.detail = &models.TorrentInfo{ID: "A", Status: "downloaded", Links: []string{"link"}}
+	m.detail = &models.TorrentInfo{
+		Torrent: models.Torrent{ID: "A", Status: "downloaded", Links: []string{"link"}},
+	}
 	m.mode = modeMain
 	m, prepare := uxRune(m, 'd')
 	if dialog == modeSort {

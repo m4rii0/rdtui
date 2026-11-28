@@ -643,9 +643,13 @@ func TestPickerDoesNotRetargetAfterListRefresh(t *testing.T) {
 			if action == actionOpenSelectFiles {
 				status = "waiting_files_selection"
 			}
-			info := models.TorrentInfo{ID: "A", Status: status, Files: []models.TorrentFile{
-				{ID: 10, Path: "one", Selected: true}, {ID: 20, Path: "two", Selected: true},
-			}, Links: []string{"first", "second"}}
+			info := models.TorrentInfo{
+				Torrent: models.Torrent{ID: "A", Status: status, Links: []string{"first", "second"}},
+				Files: []models.TorrentFile{
+					{ID: 10, Path: "one", Selected: true},
+					{ID: 20, Path: "two", Selected: true},
+				},
+			}
 			m.mode, m.detail, m.torrents = modeDetail, &info, []models.Torrent{info.Torrent}
 			opened, _ := m.handleShortcutAction(action)
 			m = opened.(Model)
@@ -675,8 +679,14 @@ func TestPickerDoesNotRetargetAfterListRefresh(t *testing.T) {
 
 func TestFileSelectionUsesOriginalSourceWhenDetailChanges(t *testing.T) {
 	service := &bulkFileSelectionTestService{}
-	a := models.TorrentInfo{ID: "A", Status: "waiting_files_selection", Files: []models.TorrentFile{{ID: 10, Selected: true}}}
-	b := models.TorrentInfo{ID: "B", Status: "waiting_files_selection", Files: []models.TorrentFile{{ID: 20, Selected: true}}}
+	a := models.TorrentInfo{
+		Torrent: models.Torrent{ID: "A", Status: "waiting_files_selection"},
+		Files:   []models.TorrentFile{{ID: 10, Selected: true}},
+	}
+	b := models.TorrentInfo{
+		Torrent: models.Torrent{ID: "B", Status: "waiting_files_selection"},
+		Files:   []models.TorrentFile{{ID: 20, Selected: true}},
+	}
 	m := NewModel(Dependencies{Torrents: service, Runtime: newTestRuntime(t)})
 	m.mode, m.detail, m.torrents = modeDetail, &a, []models.Torrent{a.Torrent, b.Torrent}
 	opened, _ := m.handleSelectFilesAction()

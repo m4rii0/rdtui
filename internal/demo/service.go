@@ -417,15 +417,17 @@ func (s *Service) makeTorrent(id, name, status string, progress float64, bytes i
 	}
 
 	return models.TorrentInfo{
-		ID:               id,
-		Filename:         name,
-		Hash:             hash,
-		Bytes:            bytes,
-		Host:             "real-debrid.com",
-		Progress:         progress,
-		Status:           status,
-		Added:            time.Now(),
-		Links:            links,
+		Torrent: models.Torrent{
+			ID:       id,
+			Filename: name,
+			Hash:     hash,
+			Bytes:    bytes,
+			Host:     "real-debrid.com",
+			Progress: progress,
+			Status:   status,
+			Added:    time.Now(),
+			Links:    links,
+		},
 		OriginalFilename: name,
 		OriginalBytes:    bytes,
 		Files:            files,
