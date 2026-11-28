@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -52,7 +53,10 @@ func (e *CredentialLoadError) Error() string {
 }
 func (e *CredentialLoadError) Unwrap() error { return e.Err }
 
-var errSessionReplaced = errors.New("session replaced")
+// ErrSessionReplaced means a newer session superseded an in-flight login.
+var ErrSessionReplaced = errors.New("session replaced")
+
+var errDeviceAccessExpired = errors.New("device access token expired before use")
 
 type refreshCall struct {
 	done chan struct{}
@@ -63,14 +67,14 @@ type refreshCall struct {
 // mu also serializes durable commits with generation replacement. OAuth and
 // validation run outside it; their results must still belong to this generation.
 type Manager struct {
-	mu                sync.Mutex
-	deps              SessionDependencies
-	generation        uint64
-	session           models.AuthSession
-	creds             *models.DeviceCredentials
-	pending           *models.DeviceCredentials
-	pendingDeviceCode string
-	refresh           *refreshCall
+	mu           sync.Mutex
+	deps         SessionDependencies
+	generation   uint64
+	session      models.AuthSession
+	creds        *models.DeviceCredentials
+	pending      *models.DeviceCredentials
+	deviceLogins map[string]*deviceLogin
+	refresh      *refreshCall
 }
 
 func NewManager(deps SessionDependencies) *Manager {
@@ -84,9 +88,12 @@ func NewManager(deps SessionDependencies) *Manager {
 func (m *Manager) Snapshot() models.AuthSession {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	snapshot := m.session
-	snapshot.Token = ""
-	return snapshot
+	return displaySession(m.session)
+}
+
+func displaySession(session models.AuthSession) models.AuthSession {
+	session.Token = ""
+	return session
 }
 
 // RejectToken attributes a confirmed rejection to the token actually sent.
@@ -104,43 +111,85 @@ func (m *Manager) replaceLocked() {
 	m.generation++
 	m.session = models.AuthSession{Method: models.AuthMethodNone}
 	m.creds, m.pending, m.refresh = nil, nil, nil
-	m.pendingDeviceCode = ""
+	m.deviceLogins = nil
 }
 
-func (m *Manager) needsRefresh(creds models.DeviceCredentials) bool {
-	return creds.AccessToken == "" || !creds.ExpiresAt.After(m.deps.Now().Add(time.Minute))
+// A freshly issued or validated token can serve this caller until actual
+// expiry. Later callers request a minute of remaining validity.
+func (m *Manager) needsRefresh(creds models.DeviceCredentials, fresh bool) bool {
+	deadline := m.deps.Now()
+	if !fresh {
+		deadline = deadline.Add(time.Minute)
+	}
+	return creds.AccessToken == "" || !creds.ExpiresAt.After(deadline)
 }
 
 func canRefresh(creds models.DeviceCredentials) bool {
 	return creds.ClientID != "" && creds.ClientSecret != "" && creds.RefreshToken != ""
 }
 
+// Check the lifetime at issuance, not the remaining lifetime when a worker
+// receives the response. An expired access token can carry a valid rotation.
+func validateRotation(creds models.DeviceCredentials) error {
+	if !canRefresh(creds) || creds.AccessToken == "" || !creds.ExpiresAt.After(creds.CreatedAt) {
+		return fmt.Errorf("%w: incomplete device credentials or invalid lifetime", realdebrid.ErrInvalidOAuthResponse)
+	}
+	return nil
+}
+
+func (m *Manager) rotateDevice(ctx context.Context, creds models.DeviceCredentials) (models.DeviceCredentials, error) {
+	if !canRefresh(creds) {
+		return models.DeviceCredentials{}, ErrNoValidCredentials
+	}
+	refreshed, err := m.deps.OAuth.RefreshToken(ctx, creds.ClientID, creds.ClientSecret, creds.RefreshToken)
+	if err != nil {
+		return models.DeviceCredentials{}, fmt.Errorf("refresh device token: %w", err)
+	}
+	if err := validateRotation(refreshed); err != nil {
+		return models.DeviceCredentials{}, err
+	}
+	return refreshed, nil
+}
+
 // Token coalesces work per generation, but each caller owns only its wait.
 // Spawn registers the shared worker with the application runtime, never with a
 // caller's context. Even if all waiters leave, the root and timeout bound it.
 func (m *Manager) Token(ctx context.Context) (string, error) {
+	session, err := m.currentSession(ctx)
+	return session.Token, err
+}
+
+func (m *Manager) currentSession(ctx context.Context) (models.AuthSession, error) {
+	var validated *uint64
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return models.AuthSession{}, err
 		}
 		if err := m.deps.Root.Err(); err != nil {
-			return "", err
+			return models.AuthSession{}, err
 		}
 		m.mu.Lock()
-		if m.pending == nil && m.session.Token != "" && (m.creds == nil || !m.needsRefresh(*m.creds)) {
-			token := m.session.Token
-			m.mu.Unlock()
-			return token, nil
+		if m.pending == nil && m.session.Token != "" {
+			justValidated := validated != nil && *validated == m.generation
+			if m.creds == nil || !m.needsRefresh(*m.creds, justValidated) {
+				session := m.session
+				m.mu.Unlock()
+				return session, nil
+			}
+			if justValidated {
+				m.mu.Unlock()
+				return models.AuthSession{}, errDeviceAccessExpired
+			}
 		}
 		if m.creds == nil && m.pending == nil {
 			m.mu.Unlock()
-			return "", ErrNoValidCredentials
+			return models.AuthSession{}, ErrNoValidCredentials
 		}
+		generation := m.generation
 		call := m.refresh
 		if call == nil {
 			call = &refreshCall{done: make(chan struct{})}
 			m.refresh = call
-			generation := m.generation
 			err := m.deps.Spawn(m.deps.Root, func(root context.Context) {
 				work, cancel := context.WithTimeout(root, 30*time.Second)
 				defer cancel()
@@ -162,13 +211,17 @@ func (m *Manager) Token(ctx context.Context) (string, error) {
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return models.AuthSession{}, ctx.Err()
 		case <-m.deps.Root.Done():
-			return "", m.deps.Root.Err()
+			return models.AuthSession{}, m.deps.Root.Err()
 		case <-call.done:
-			if call.err != nil && !errors.Is(call.err, errSessionReplaced) {
-				return "", call.err
+			if errors.Is(call.err, ErrSessionReplaced) {
+				continue
 			}
+			if call.err != nil {
+				return models.AuthSession{}, call.err
+			}
+			validated = &generation
 		}
 	}
 }
@@ -182,7 +235,6 @@ func (m *Manager) savePendingLocked() error {
 		return &CredentialPersistenceError{Err: err}
 	}
 	m.creds, m.pending = m.pending, nil
-	m.pendingDeviceCode = ""
 	return nil
 }
 
@@ -190,34 +242,36 @@ func (m *Manager) refreshDevice(ctx context.Context, generation uint64) error {
 	m.mu.Lock()
 	if m.generation != generation {
 		m.mu.Unlock()
-		return errSessionReplaced
+		return ErrSessionReplaced
 	}
 	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
 		return err
 	}
+	newlyIssued := m.pending != nil
 	if err := m.savePendingLocked(); err != nil {
 		m.mu.Unlock()
 		return err
 	}
 	creds := *m.creds
 	m.mu.Unlock()
-	if m.needsRefresh(creds) {
-		if !canRefresh(creds) {
-			return ErrNoValidCredentials
-		}
-		refreshed, err := m.deps.OAuth.RefreshToken(ctx, creds.ClientID, creds.ClientSecret, creds.RefreshToken)
+	// A retried save already supplied this request's rotation. Refresh it
+	// again only if its access token actually expired while waiting.
+	if m.needsRefresh(creds, newlyIssued) {
+		refreshed, err := m.rotateDevice(ctx, creds)
 		if err != nil {
-			return m.deviceFailure(generation, fmt.Errorf("refresh device token: %w", err))
+			return m.deviceFailure(generation, err)
 		}
 		m.mu.Lock()
 		if m.generation != generation {
 			m.mu.Unlock()
-			return errSessionReplaced
+			return ErrSessionReplaced
 		}
 		m.pending = new(refreshed)
 		m.session.Token = ""
-		if err := ctx.Err(); err != nil {
+		// The worker's request deadline can expire after issuance. Save the
+		// accepted rotation as long as the owning runtime is still alive.
+		if err := m.deps.Root.Err(); err != nil {
 			m.mu.Unlock()
 			return err
 		}
@@ -227,10 +281,12 @@ func (m *Manager) refreshDevice(ctx context.Context, generation uint64) error {
 			return err
 		}
 		creds = refreshed
-		// A malformed/short-lived OAuth result must not cause an unbounded loop.
-		if m.needsRefresh(creds) {
-			return ErrNoValidCredentials
-		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.needsRefresh(creds, true) {
+		return errDeviceAccessExpired
 	}
 	user, err := m.deps.Validate(ctx, creds.AccessToken)
 	if err != nil {
@@ -239,7 +295,7 @@ func (m *Manager) refreshDevice(ctx context.Context, generation uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.generation != generation {
-		return errSessionReplaced
+		return ErrSessionReplaced
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -254,11 +310,16 @@ func (m *Manager) deviceFailure(generation uint64, err error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.generation != generation {
-		return errSessionReplaced
+		return ErrSessionReplaced
 	}
-	if apiErr, ok := errors.AsType[*realdebrid.APIError](err); ok && apiErr.StatusCode == 401 {
+	if deviceRejected(err) {
 		m.replaceLocked()
 		return errors.Join(ErrNoValidCredentials, err)
 	}
 	return err
+}
+
+func deviceRejected(err error) bool {
+	apiErr, ok := errors.AsType[*realdebrid.APIError](err)
+	return ok && apiErr.StatusCode == http.StatusUnauthorized
 }

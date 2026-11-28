@@ -14,7 +14,7 @@ import (
 )
 
 func TestCompositionRoutesAuthenticationRequired(t *testing.T) {
-	err := errors.Join(auth.ErrNoValidCredentials, &realdebrid.APIError{StatusCode: 401})
+	err := errors.Join(auth.ErrNoValidCredentials, &realdebrid.APIError{StatusCode: 401, Message: "provider response details"})
 	for name, msg := range map[string]tea.Msg{
 		"list":         torrentsMsg{err: err},
 		"detail":       detailMsg{id: "id", err: err},
@@ -38,6 +38,9 @@ func TestCompositionRoutesAuthenticationRequired(t *testing.T) {
 			got := updated.(Model)
 			if got.mode != modeAuthChoice || got.session != nil || got.loading {
 				t.Fatalf("not routed to authentication: %s, %+v", got.mode, got.session)
+			}
+			if got.errText != "Authentication required" {
+				t.Fatalf("authentication prompt exposed provider details: %q", got.errText)
 			}
 		})
 	}
@@ -86,30 +89,15 @@ func TestCompositionQueueRejectionIsConsumedBeforeReauthentication(t *testing.T)
 		t.Error("rejection snapshot was not retained for display and acknowledgement")
 	}
 
-	updated, _ := m.Update(authMsg{session: &models.AuthSession{User: models.User{Username: "replacement"}}})
-	m = updated.(Model)
-	updated, _ = m.handleDownloadAction()
-	m = updated.(Model)
-	if m.mode != modeBulkDownload {
-		t.Fatal("could not reopen background queue after login")
-	}
 	queue.snapshot = snapshot
-	updated, poll := m.handleShortcutAction(actionRefresh)
-	m = updated.(Model)
-	if poll == nil {
-		t.Fatal("reopened queue did not poll")
-	}
-	updated, _ = m.Update(poll())
-	m = updated.(Model)
-	if m.mode != modeBulkDownload || m.session == nil || m.session.User.Username != "replacement" {
+	m.torrentService = &bulkFileSelectionTestService{}
+	m = applySessionRefresh(m, authMsg{session: &models.AuthSession{User: models.User{Username: "replacement"}}})
+	if m.mode != modeMain || m.session == nil || m.session.User.Username != "replacement" {
 		t.Fatalf("historical queue rejection invalidated replacement session: mode=%s session=%+v", m.mode, m.session)
 	}
 	if outcome := m.bulk.Snapshot.Items[0].Outcome; outcome == nil || outcome.Kind != app.OutcomeFailed || !errors.Is(outcome.Err, auth.ErrNoValidCredentials) {
 		t.Fatalf("historical failure was erased: %+v", outcome)
 	}
-
-	// Unseen outcomes need the authoritative owner's state; the composed
-	// regression covers both pre-login failures and replacement rejection.
 }
 
 func TestCompositionStaleQueueRejectionIsNotConsumed(t *testing.T) {

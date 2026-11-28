@@ -96,6 +96,7 @@ type ManagedDownloadRequest struct {
 	URL      string
 	Dir      string
 	Filename string
+	Replace  bool // Replace the prepared destination only after a successful transfer.
 }
 
 type ManagedDownloadStatus string

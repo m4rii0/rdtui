@@ -11,6 +11,8 @@ HTTP client, clock, cancelable wait, file inspection, and backend
 factory to `app.NewApplication`. `applicationDependencies` exposes only the
 feature contracts to the TUI. `NewApplication` binds the default system desktop
 adapter to its runtime root; an explicitly injected desktop remains supported.
+Each interactive session owns one `Runtime`, in demo and production. The
+synchronous update commands use the signal context directly.
 
 ```text
 cmd/rdtui
@@ -55,21 +57,21 @@ There are two cancellation levels:
    Internal queue cancellation cancels the owned transfer, not just observation.
    No new user-facing cancel shortcut is provided.
 
-The entry point uses `signal.NotifyContext` for interrupt and SIGTERM. Quit stops
-runtime admission; `cleanupRuntime` supplies a fresh background-derived **2-second
-deadline**, shared by application/backend closure and runtime draining.
+The entry point uses `signal.NotifyContext` for interrupt, SIGTERM, and terminal
+hangup (SIGHUP). Quit stops runtime admission; `closeSession` supplies a fresh
+background-derived **2-second deadline**, shared by application/backend closure
+and runtime draining.
 `Application.Close` stops its runtime before closing downloads and waiting for
 workers. Errors are joined and reported, including an expired cleanup deadline.
 Repeated closes wait on the same eventual completion; a timed-out caller does not
 reopen admission or abandon cleanup. Do not use the canceled root context as the
 cleanup context.
 
-The `Desktop` consumer interface remains context-free. Its production
-`download.SystemDesktop` adapter uses the application root and a **5-second cap
-per call**, shared across clipboard fallback candidates. Root cancellation stops
-the helper immediately; otherwise the cap keeps a stalled clipboard/open/reveal
-operation finite even when its caller cannot propagate cancellation through the
-port. `exec.CommandContext.Run` kills and waits for the owned helper PID, not a
+The `download.SystemDesktop` adapter uses the application root and a **5-second cap
+per call**, shared across clipboard fallback candidates. Clipboard writes also
+follow the requesting operation's context. Cancellation stops the helper without
+trying another candidate; if no candidate succeeds, a missing helper is
+distinguished from one that failed. `exec.CommandContext.Run` kills and waits for the owned helper PID, not a
 process group; intentionally launched application descendants are not killed or
 waited for. macOS `open` does not use `-W`. Windows open/reveal starts an owned
 copy of rdtui in a private helper mode (not a CLI command), passing the filename
@@ -123,6 +125,9 @@ retain the last snapshot and retry, without freeing admission. `ErrBackendLost`
 can establish terminal failure. TUI results carry feature generation and download
 reference; queue observations also check queue ID and item identity. Old and
 duplicate terminal messages cannot advance the next item.
+Backend loss does not undo a completed publication. The queue keeps the confirmed
+item outcome, records the stop cause separately, and stops before preparing another
+item. A cancellation arriving after publication likewise does not undo completion.
 
 `BulkQueue` reserves a `QueueLease` for the **entire queue**, including URL
 resolution, overwrite prompts, and gaps. An unrelated active download rejects
@@ -130,6 +135,20 @@ queue admission with `ErrActiveDownload`. A second queue receives `ErrQueueActiv
 A single start during a lease reopens the queued transfer if one exists; otherwise
 it receives `ErrQueueActive` and returns to queue presentation. It cannot insert
 work into the queue. Only the queue's admitted reference can finish its item.
+
+Both individual and queued transfers carry the inspected destination and the
+overwrite decision to the backend. They write to staging on the same filesystem
+and publish the complete payload at that path. Without overwrite consent, a
+file that appears during transfer survives; with consent, the old file remains
+available until publication. The direct backend requires a complete HTTP `200`
+response, including empty and chunked responses. A partial `206` is not success.
+Publication checks for cancellation after preparing permissions and before the
+rename or link. On Unix, replacements are private to the staging file's owner:
+only owner read/write bits can remain, and inherited access ACLs are removed.
+The destination may change before rename, so replacement never copies its
+permissions. On Windows, new files receive a protected copy of the destination
+folder's inherited file DACL at publication; later parent ACL changes do not
+propagate to that copy.
 
 `QueueSnapshot` is an immutable observation (nested mutable results are copied).
 UI polls do not drive execution. `QueueDecision` identifies queue ID and item
@@ -142,8 +161,9 @@ bounds its drain wait.
 
 ### Ambiguous starts and stops require restart
 
-If aria2 returns a GID but the first status lookup fails, it remains an admitted
-waiting transfer and polling recovers. An explicit rejected start frees its
+Aria2 admission returns the acknowledged GID without waiting for progress.
+A failed first observation does not undo admission. Permanent backend loss
+stops the queue before any more items are resolved. An explicit rejected start frees its
 reservation. A transport failure after `AddURI` without a known GID matches
 `download.ErrUncertainStart`: downloader admission closes, the owned backend is
 shut down, the current queue item fails, and unstarted items are canceled. A stop
@@ -159,6 +179,8 @@ Ordinary item failures continue. Each planned unit has one success, failed,
 skipped, or canceled outcome. In-flight canceled mutations can be
 `RemoteOutcomeUnknown`; completed results survive cancellation and unstarted work
 is canceled. There is no automatic replay of ambiguous mutations.
+A request-level timeout fails that item; only interruption of the batch itself
+prevents the remaining requests.
 
 Link outcomes retain torrent ID, target index, URL, and error. Empty URLs fail.
 `ResolvedURLs` retains successful targets in order, including duplicates;
@@ -194,8 +216,17 @@ without silently falling back to OAuth. Private tokens never refresh.
 
 Concurrent device refreshes coalesce per session generation. Each caller can
 cancel its wait independently while the runtime-owned refresh remains bounded.
+Of overlapping interactive replacements for the same generation, the first
+successful commit wins. A late completion cannot persist its credentials over
+that session or return a snapshot of another login.
+A successful login returns its own committed display snapshot. If a different
+login wins first, the TUI uses the credential owner's current snapshot.
 Interactive replacement changes generation and serializes durable commit with
 replacement; an old refresh cannot overwrite a new session or credentials.
+An interactive device candidate must validate before it can win this commit.
+Its validation and initial save are runtime-owned once the exchange is accepted;
+canceling the caller only stops its wait. Failed candidates leave the active
+session unchanged.
 
 Freshly issued device credentials must be saved **before** they become usable for
 API requests. On save failure, `CredentialPersistenceError` retains the cause and
@@ -232,6 +263,16 @@ for rendering without rejecting a successful replacement session. A real
 rejection that clears the owner's current session remains actionable. Both real
 and demo composition supply this narrow read-only contract.
 
+Provider API and OAuth requests do not follow redirects. Fetching a `.torrent`
+from an external URL is an anonymous GET; upload looks up the current token
+again. Local and external torrent metadata are limited to 16 MiB. OAuth success
+responses are validated before replacing credentials; error diagnostics are
+bounded. Private-token input is masked and key contents are not logged.
+A newly opened debug log replaces the previous file rather than writing new
+entries through an inode that a reader of the old log may still have open.
+Windows creates the new log with a protected ACL. If replacement is blocked,
+diagnostics go to a separate private log and the path is reported on stderr.
+
 ## Configuration provenance and atomic replacement
 
 `config.Config` is the persisted preference DTO. `config.Repository` owns it and
@@ -259,14 +300,22 @@ not a cross-process lock, cross-file transaction, or power-loss durability promi
 ### TUI UX presentation contracts
 
 `internal/tui/layout.go` owns fixed list geometry and single-line feedback;
-`activity.go` projects existing observed transfer/queue state and returns to the
-prior base screen with a dedicated context. `navigation.go` owns page movement,
-ordering and the quit dialog. Quit context is separate from popup/download return
+`activity.go` presents pending admission as well as observed transfers and queues;
+opening activity uses that same priority and returns to the prior base screen.
+`navigation.go` owns page movement, ordering and the quit dialog.
+Quit context is separate from popup/download return
 destinations. No render path starts work or performs network I/O. Standalone
 download observation continues outside the progress screen at the existing cadence.
 Queue observations update the screen beneath a quit confirmation without replacing
 that confirmation. Canceling quit reveals any newly pending overwrite decision;
 the cancellation key can never double as authorization for that decision.
+Sort and quit dialogs keep the next key while either a queue or an individual
+download awaits overwrite confirmation. A file or target picker retains its
+source torrent and verifies the captured ID when a full list page cannot prove
+its absence. Source deletion is associated only with the admitted transfer
+reference. After reauthentication the TUI resumes observing active work without
+replaying a start or confirming a pending decision.
+The delete reply may clear only the transfer association captured at confirmation.
 
 List columns adapt at 40/60/80 usable cells after marking/scrollbar space. The
 two-cell selection space is reserved in both normal and batch modes, so toggling
@@ -291,11 +340,11 @@ slice ownership, and JSON regression suite. Test names are searchable with
 | Requirement | Evidence (package: test names) |
 |---|---|
 | R1 runtime/cancellation | app: `TestRuntimeRejectsWorkAfterStop`, `TestRuntimeCancelsAndDrains`, `TestRuntimeWaitDeadline`, `TestApplicationCloseDuringRefresh`, `TestApplicationCloseDuringOverwrite`, `TestCoordinatorBackendShutdownHasIndependentBound`, `TestCoordinatorCloseForwardsEarlierDeadlineAfterParentStop`, `TestCoordinatorCloseRetriesWaitingForBackendDrain`; tui: `TestQuitCancelsOutstandingCommand`, `TestBulkApplicationRunsWithoutPresentation` |
-| R2 backend lifecycle | directdl and aria2: `TestStartRacingWithShutdown`, `TestConcurrentShutdown`, `TestShutdownDeadlineCanBeRetried`; download: `TestStartAfterShutdown`, `TestCanceledStartNotAdmitted`; directdl: `TestTransferContextCancelsHTTP`; aria2: `TestTransferContextCancelsOwnedGID`, `TestRPCAdapterCloseInterruptsBlockedWrite`, `TestShutdownReapsProcessWhenRPCShutdownIsUndeliverable` |
+| R2 backend lifecycle | directdl and aria2: `TestConcurrentShutdown`, `TestShutdownDeadlineCanBeRetried`; download: `TestStartAfterShutdown`, `TestCanceledStartNotAdmitted`; directdl: `TestStartRacingWithShutdown`, `TestTransferContextCancelsHTTP`; aria2: `TestTransferContextCancelsOwnedGID`, `TestRPCAdapterCloseInterruptsBlockedWrite`, `TestShutdownWaitersHaveIndependentDeadlinesDuringInterruption` |
 | R3 identity/single transfer | app: `TestConcurrentStartsShareReservation`, `TestConcurrentStatusQueriesCoalesce`, `TestStatusFailureDoesNotReleaseActiveSlot`, `TestLateStatusCannotOverwriteCurrent`, `TestUncertainStartRequiresRestart`, `TestQueueDuplicateCompletionAdvancesOnce`; tui: `TestLateDownloadResultIgnored`, `TestDuplicateTerminalResultIgnored`; aria2: `TestAdmittedGIDSurvivesStatusError` |
 | R4 batch results | app: `TestBatchPreservesOrderAndContinues`, `TestBatchCancelStopsRequests`, `TestCanceledMutationOutcomeUnknown`, `TestCopyCountsTargetsNotTorrents`, `TestClipboardFailureRetainsResolvedURLs`, `TestSelectionCopiesNestedIDs`; tui: `TestBatchCopyRendersExactUnits` |
 | R5 queue/TUI | app: `TestQueueAdvancesWithoutUI`, `TestQueueLeasePreventsInterleavedStarts`, `TestQueueStaleDecisionRejected`, `TestQueueCancelWaitsForTransferStop`, `TestQueueStopUnconfirmedRequiresRestart`; tui: `TestBulkApplicationRunsWithoutPresentation`, `TestBulkOverwriteDecisionUsesItemIdentity`, `TestBulkCleanupUsesTerminalOutcomes`, `TestBulkCleanupCanceledAndSkippedNotPreselected` |
-| R6 injection | app: `TestCompositionUsesInjectedDependencies`, `TestAuthenticatedOperationsBeforeLoginReturnAuthRequired`; demo: `TestDemoSatisfiesFeatureContracts`, `TestDemoBulkQueueUsesSharedAdmissionAndRunsWithoutUI`; tui: `TestDownloadFeatureNeedsOnlyDownloadDependencies` |
+| R6 injection | app: `TestCompositionUsesInjectedDependencies`, `TestAuthenticatedOperationsBeforeLoginReturnAuthRequired`; demo: `TestDemoPreparedDownloadBlocksBulkAdmission`, `TestDemoBulkQueueRunsWithoutUI`; tui: `TestDownloadFeatureNeedsOnlyDownloadDependencies` |
 | R7 session | auth: `TestConcurrentRefreshCoalesced`, `TestRefreshWaiterCanCancel`, `TestRefreshBoundedByRootAndTimeout`, `TestPendingRotatedCredentialsRetrySave`, `TestInteractiveDeviceCredentialsPendingSave`, `TestOldRefreshCannotSaveOverNewDeviceSession`, `TestMissingCredentialsDifferFromCorruptOrUnreadable`; app: `TestSessionRefreshReachesTorrentRequests`, `TestApplicationCloseDuringRefresh`; realdebrid: `TestAPIErrorPreservesStatusAndCode`, `TestMutationNotAutomaticallyReplayed` |
 | R8 configuration | config: `TestAtomicSavePreservesOldFileOnFailure`, `TestAtomicSaveCleansTemporaryFiles`, `TestAtomicSaveReplacesExistingFile`, `TestUnrelatedSaveDoesNotPersistEnvironment`, `TestExplicitTokenSaveUsesEnteredToken`, `TestConcurrentPreferenceUpdatesPreserveBothChanges`, `TestFailedSaveDoesNotPublishPreferences`, `TestResolvePreferences`, `TestStoredJSONCompatibility` |
 | R9 verification | `make verify` (format, tidy diff, vet/lint, full tests, build), `make test-race`, `make build-all`; `.github/workflows/verify.yml` runs Linux verification/race and native Linux/macOS/Windows persistence tests |

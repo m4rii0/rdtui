@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -66,29 +67,20 @@ func TestFilterTorrentsFuzzy(t *testing.T) {
 		{ID: "3", Filename: "Elephant Dream", Status: "error", Progress: 0, Bytes: 4096, Added: time.Now()},
 	}
 
-	result := filterTorrents(torrents, "bunny")
-	if len(result) != 1 || result[0].ID != "1" {
-		t.Fatalf("filter 'bunny': got %d results, want 1 with ID=1", len(result))
-	}
-
-	result = filterTorrents(torrents, "DONE")
-	if len(result) != 1 || result[0].ID != "1" {
-		t.Fatalf("filter 'DONE': got %d results, want 1 with ID=1", len(result))
-	}
-
-	result = filterTorrents(torrents, "movie")
-	if len(result) != 1 || result[0].ID != "2" {
-		t.Fatalf("filter 'movie': got %d results, want 1 with ID=2", len(result))
-	}
-
-	result = filterTorrents(torrents, "xyz")
-	if len(result) != 0 {
-		t.Fatalf("filter 'xyz': got %d results, want 0", len(result))
-	}
-
-	result = filterTorrents(torrents, "")
-	if len(result) != 0 {
-		t.Fatalf("filter '': got %d results, want 0 (empty query returns nothing)", len(result))
+	for query, want := range map[string][]string{
+		"bunny": {"1"}, "DONE": {"1"}, "movie": {"2"}, "xyz": {}, "": {"1", "2", "3"},
+	} {
+		m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+		m.mode, m.torrents = modeMain, torrents
+		m, _ = uxRune(m, '/')
+		for _, r := range query {
+			m, _ = uxRune(m, r)
+		}
+		got := idsOf(m.visibleTorrents())
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("visible IDs for %q = %v, want %v", query, got, want)
+		}
 	}
 }
 

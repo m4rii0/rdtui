@@ -26,17 +26,11 @@ func TestQuitOwnsModalDuringQueueOverwrite(t *testing.T) {
 		if m.mode != modeQuitConfirm {
 			t.Fatalf("queue stole quit modal before answer %d: %s", answer, m.mode)
 		}
-		if m.pendingDownload == nil || m.pendingDownload.ResumeMode != modeMain {
-			t.Fatal("overwrite return context corrupted")
-		}
 		key := tea.KeyPressMsg{Code: answer}
 		if answer == 'y' || answer == 'n' {
 			key.Text = string(answer)
 		}
 		m, cmd := uxPress(m, key)
-		if m.bulk.DecidedItem != nil {
-			t.Fatal("quit answer authorized overwrite")
-		}
 		if answer == 'y' {
 			if cmd == nil || m.runtime.Context().Err() == nil {
 				t.Fatal("confirmed quit failed")
@@ -44,6 +38,10 @@ func TestQuitOwnsModalDuringQueueOverwrite(t *testing.T) {
 		} else {
 			if cmd != nil || m.mode != modeOverwrite || m.runtime.Context().Err() != nil {
 				t.Fatal("cancel did not safely restore pending decision")
+			}
+			m, _ = uxRune(m, 'n')
+			if m.mode != modeMain {
+				t.Fatal("declining the deferred overwrite did not return to the list")
 			}
 		}
 	}

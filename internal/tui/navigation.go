@@ -92,10 +92,50 @@ func (m Model) navigationAction(action shortcutAction) (tea.Model, tea.Cmd) {
 		m.runtime.Stop()
 		return m, tea.Quit
 	}
-	if (action == actionSortApply || action == actionSortCancel) && m.pendingDownload != nil {
-		m.mode = modeOverwrite
-	}
 	return m, nil
+}
+
+func (m *Model) presentPendingOverwrite() {
+	p := m.pendingDownload
+	if p == nil || m.mode == modeOverwrite || m.helpVisible {
+		return
+	}
+	if p.Queue != nil {
+		if m.bulk == nil || m.bulk.QueueID != p.Queue.QueueID || m.bulk.Current != p.Queue.ItemIndex || !m.bulk.Snapshot.AwaitingOverwrite {
+			return
+		}
+	} else if !m.setup.current(p.Request) {
+		m.pendingDownload = nil
+		return
+	}
+	switch m.mode {
+	case modeMain, modeDetail, modeDownload, modeBulkDownload:
+		p.ResumeMode, m.mode = m.mode, modeOverwrite
+	}
+}
+
+func (m *Model) modeBelowQuit() mode {
+	if m.mode == modeQuitConfirm {
+		return m.quitReturnMode
+	}
+	return m.mode
+}
+
+func (m *Model) showDownloadScreen(screen mode) {
+	origin := m.modeBelowQuit()
+	switch origin {
+	case modeMain, modeDetail:
+		m.transferReturnMode = origin
+	case modeDownload, modeBulkDownload:
+		// Switching between transfer screens keeps the originating workbench.
+	default:
+		return
+	}
+	if m.mode == modeQuitConfirm {
+		m.quitReturnMode = screen
+	} else {
+		m.mode = screen
+	}
 }
 
 func renderNavigationPopup(m Model) string {

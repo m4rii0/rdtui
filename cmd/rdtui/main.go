@@ -26,7 +26,6 @@ import (
 )
 
 func main() {
-	debug.Init()
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -38,20 +37,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	debug.Init()
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
-	runtime := app.NewRuntime(ctx)
-	defer runtime.Stop()
-	root := newRootCommand(runtime.Context(), stdout, commandHandlers{
-		runTUI: func() error {
-			return runTUI(ctx, runtime)
-		},
-		checkUpdate: func(ctx context.Context, stdout io.Writer) error {
-			return runtime.Do(ctx, func(ctx context.Context) error { return runCheckUpdate(ctx, stdout) })
-		},
-		update: func(ctx context.Context, stdout io.Writer, opts updateOptions) error {
-			return runtime.Do(ctx, func(ctx context.Context) error { return runUpdate(ctx, stdout, opts) })
-		},
+	root := newRootCommand(ctx, stdout, commandHandlers{
+		runTUI:      func() error { return runTUI(ctx) },
+		checkUpdate: runCheckUpdate,
+		update:      runUpdate,
 	})
 	root.SetArgs(args)
 	root.SetOut(stdout)
@@ -70,34 +62,36 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runTUI(ctx context.Context, runtime *app.Runtime) (err error) {
-	deps := tui.Dependencies{Runtime: runtime}
-	var closeService func(context.Context) error
-	if os.Getenv("RDTUI_DEMO") == "1" {
-		svc := demo.NewService(runtime.Context())
-		deps.Auth, deps.Torrents, deps.Downloads, deps.Desktop = svc, svc, svc, svc
-		deps.AuthState = svc
-		deps.Batches, deps.Bulk, deps.PrepareDownload = svc.NewBatches(), svc.NewBulkQueue(runtime), svc.PrepareDownload
-		closeService = svc.Close
-	} else {
-		options, err := productionOptions()
-		if err != nil {
-			return fmt.Errorf("failed to initialize app: %w", err)
-		}
-		application, err := app.NewApplication(runtime.Context(), options)
-		if err != nil {
-			return fmt.Errorf("failed to initialize app: %w", err)
-		}
-		closeService = application.Close
-		deps = applicationDependencies(application)
+func runTUI(ctx context.Context) (err error) {
+	deps, closeService, err := interactiveSession(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to initialize app: %w", err)
 	}
-	defer func() { err = errors.Join(err, cleanupRuntime(runtime, closeService)) }()
+	defer func() { err = errors.Join(err, closeSession(closeService)) }()
 
 	program := tea.NewProgram(tui.NewModel(deps), tea.WithContext(ctx))
 	if _, err := program.Run(); err != nil {
 		return fmt.Errorf("rdtui error: %w", err)
 	}
 	return nil
+}
+
+func interactiveSession(ctx context.Context) (tui.Dependencies, func(context.Context) error, error) {
+	if os.Getenv("RDTUI_DEMO") == "1" {
+		svc := demo.NewService(ctx)
+		return tui.Dependencies{Runtime: svc.Runtime, Auth: svc, AuthState: svc, Torrents: svc,
+			Downloads: svc, Desktop: svc, Batches: svc.NewBatches(), Bulk: svc.NewBulkQueue(),
+			PrepareDownload: svc.PrepareDownload}, svc.Close, nil
+	}
+	options, err := productionOptions()
+	if err != nil {
+		return tui.Dependencies{}, nil, err
+	}
+	application, err := app.NewApplication(ctx, options)
+	if err != nil {
+		return tui.Dependencies{}, nil, err
+	}
+	return applicationDependencies(application), application.Close, nil
 }
 
 func applicationDependencies(a *app.Application) tui.Dependencies {
@@ -153,16 +147,11 @@ func downloadFileSize(path string) (int64, bool, error) {
 	return info.Size(), true, nil
 }
 
-func cleanupRuntime(runtime *app.Runtime, closeService func(context.Context) error) error {
-	runtime.Stop()
+func closeSession(closeService func(context.Context) error) error {
 	// Shutdown must not inherit the canceled signal/program context.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	var closeErr error
-	if closeService != nil {
-		closeErr = closeService(ctx)
-	}
-	return errors.Join(closeErr, runtime.Wait(ctx))
+	return closeService(ctx)
 }
 
 func printVersion(stdout io.Writer) error {

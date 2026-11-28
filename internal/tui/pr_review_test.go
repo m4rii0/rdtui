@@ -114,10 +114,14 @@ func TestReviewCompactAuthenticationControls(t *testing.T) {
 				t.Errorf("missing %q: %s", text, view)
 			}
 		}
-		m.mode, m.inputPrompt = modeTokenInput, "Private token"
+		m.mode = modeAuthChoice
+		m, _ = uxRune(m, 't')
 		m.input.SetValue("token-value")
 		view = ansi.Strip(renderView(m))
-		for _, text := range []string{"token-value", "submit", "cancel"} {
+		if strings.Contains(view, "token-value") {
+			t.Fatal("compact view exposed private token")
+		}
+		for _, text := range []string{strings.Repeat("*", len("token-value")), "submit", "cancel"} {
 			if !strings.Contains(view, text) {
 				t.Errorf("missing %q: %s", text, view)
 			}

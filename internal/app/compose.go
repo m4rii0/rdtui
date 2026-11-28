@@ -30,7 +30,7 @@ type ApplicationOptions struct {
 // than a second facade with its own session, client or active-download state.
 type Application struct {
 	Runtime   *Runtime
-	Auth      *Authentication
+	Auth      Authentication
 	Torrents  *TorrentService
 	Downloads *DownloadCoordinator
 	Batches   *BatchService
@@ -77,7 +77,7 @@ func NewApplication(ctx context.Context, options ApplicationOptions) (*Applicati
 			return nil
 		}))
 	a := &Application{
-		Runtime: runtime, Auth: &Authentication{manager: manager}, Config: prefs,
+		Runtime: runtime, Auth: manager, Config: prefs,
 		Torrents: NewTorrentService(client), Desktop: desktop,
 		Downloads: NewDownloadCoordinator(runtime.Context(), backend, cfg.DefaultDownloadDir),
 		Batches:   NewBatchService(client, desktop, options.Wait),

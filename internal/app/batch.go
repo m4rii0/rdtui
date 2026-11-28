@@ -18,8 +18,12 @@ type BatchAPI interface {
 	AddTorrentPath(context.Context, string) (models.AddTorrentResult, error)
 }
 
+type Clipboard interface {
+	CopyURL(context.Context, string) (bool, error)
+}
+
 type Desktop interface {
-	CopyURL(string) (bool, error)
+	Clipboard
 	OpenFile(string) error
 	RevealInDirectory(string) error
 }
@@ -71,16 +75,16 @@ type FileSelection struct {
 }
 
 type BatchService struct {
-	api     BatchAPI
-	desktop Desktop
-	wait    WaitFunc
+	api       BatchAPI
+	clipboard Clipboard
+	wait      WaitFunc
 }
 
-func NewBatchService(api BatchAPI, desktop Desktop, wait WaitFunc) *BatchService {
+func NewBatchService(api BatchAPI, clipboard Clipboard, wait WaitFunc) *BatchService {
 	if wait == nil {
 		wait = waitBatch
 	}
-	return &BatchService{api: api, desktop: desktop, wait: wait}
+	return &BatchService{api: api, clipboard: clipboard, wait: wait}
 }
 
 func waitBatch(ctx context.Context, duration time.Duration) error {
@@ -128,14 +132,12 @@ func (s *BatchService) run(ctx context.Context, items []ItemOutcome, throttled b
 		switch {
 		case err == nil:
 			item.Kind = OutcomeSuccess
-		case ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		case ctx.Err() != nil:
 			item.Kind, item.RemoteOutcomeUnknown = OutcomeCanceled, true
 			stopped = ctx.Err()
-			if stopped == nil {
-				stopped = err
-			}
 		default:
 			item.Kind = OutcomeFailed
+			item.RemoteOutcomeUnknown = errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 		}
 	}
 	result.Err = stopped
@@ -209,12 +211,15 @@ func (s *BatchService) CopyLinks(ctx context.Context, requests []LinkRequest) Li
 		result.Err = err
 		return result
 	}
-	if s.desktop == nil {
+	if s.clipboard == nil {
 		result.ClipboardErr = errors.New("clipboard not available")
 		return result
 	}
-	copied, err := s.desktop.CopyURL(strings.Join(result.ResolvedURLs, "\n"))
+	copied, err := s.clipboard.CopyURL(ctx, strings.Join(result.ResolvedURLs, "\n"))
 	result.ClipboardErr = err
+	if err != nil && ctx.Err() != nil {
+		result.Err = ctx.Err()
+	}
 	if err == nil && copied {
 		result.CopiedURLs = len(result.ResolvedURLs)
 	} else if err == nil {

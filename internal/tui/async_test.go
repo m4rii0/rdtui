@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -302,7 +303,7 @@ func TestSupersededRequestsCanceled(t *testing.T) {
 					cmd = m.requestDetail("old")
 				case "setup":
 					m.mode = modeChooseTarget
-					m.targets = targetPickerState{Action: handoffDownload, Items: []models.DownloadTarget{{Link: "old"}}}
+					m.targets = targetPickerState{TorrentID: "old", Action: handoffDownload, Items: []models.DownloadTarget{{Link: "old"}}}
 					updated, command := m.handlePopupConfirm()
 					m, cmd = updated.(Model), command
 				case "file-selection-setup":
@@ -404,28 +405,38 @@ func TestPollingSchedulesAfterCompletion(t *testing.T) {
 	}
 }
 
-func TestDevicePollsUseNewIdentity(t *testing.T) {
-	s := &asyncService{entered: make(chan context.Context, 1), release: make(chan struct{})}
+func TestLateDevicePollDoesNotRestartPolling(t *testing.T) {
+	s := &asyncService{resultErr: realdebrid.ErrAuthorizationPending}
 	m := NewModel(asyncDependencies(t, s))
 	m.mode = modeDeviceAuth
 	m.deviceCode = &models.DeviceCode{RequestedAt: time.Now(), ExpiresIn: 100, Interval: 1}
 	m.schedule = func(_ time.Duration, msg tea.Msg) tea.Cmd { return func() tea.Msg { return msg } }
-	// Drive the real command envelope, substituting the external provider below.
 	first := m.pollDevice()
 	if first == nil {
 		t.Fatal("missing device poll")
 	}
-	old := featureResultMsg{feature: authFeature, request: requestID{m.auth.Generation}, msg: devicePollMsg{err: realdebrid.ErrAuthorizationPending}}
+	old := first()
 	updated, tick := m.Update(old)
 	m = updated.(Model)
-	updated, _ = m.Update(tick())
+	if tick == nil {
+		t.Fatal("pending device poll did not schedule another poll")
+	}
+	updated, second := m.Update(tick())
 	m = updated.(Model)
-	m.errText = "current error"
 	updated, cmd := m.Update(old)
 	m = updated.(Model)
-	if cmd != nil || m.errText != "current error" || !m.auth.InFlight {
-		t.Fatal("old device poll was accepted during new request")
+	if cmd != nil {
+		t.Fatal("old device poll scheduled another request")
 	}
+	s.resultErr = errors.New("device authorization denied")
+	updated, _ = m.Update(second())
+	if !strings.Contains(renderView(updated.(Model)), "Device authentication failed") {
+		t.Fatal("the current device poll result was lost")
+	}
+}
+
+func (s *asyncService) CompleteDeviceFlow(context.Context, models.DeviceCode) (*models.AuthSession, error) {
+	return nil, s.resultErr
 }
 
 func TestQueueIdentitySurvivesNavigation(t *testing.T) {
@@ -446,7 +457,7 @@ func TestNewTargetPickerCancelsPreviousSetup(t *testing.T) {
 	s := &asyncService{entered: make(chan context.Context, 1), release: make(chan struct{})}
 	m := NewModel(asyncDependencies(t, s))
 	m.mode = modeMain
-	cmd := m.resolveDownload(models.DownloadTarget{Link: "old"})
+	cmd := m.resolveDownload("old", models.DownloadTarget{Link: "old"})
 	done := make(chan tea.Msg, 1)
 	go func() { done <- cmd() }()
 	ctx := <-s.entered
@@ -464,59 +475,22 @@ func TestNewTargetPickerCancelsPreviousSetup(t *testing.T) {
 	}
 }
 
-func TestQueueSetupResultsSurviveNavigation(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		stage     string
-		failed    bool
-		statError bool
-		terminal  bool
-	}{
-		{name: "resolution-success", stage: "resolve"},
-		{name: "resolution-error", stage: "resolve", failed: true},
-		{name: "path-error", stage: "resolve", statError: true, failed: true},
-		{name: "start-success", stage: "start"},
-		{name: "start-error", stage: "start", failed: true},
-		{name: "start-terminal", stage: "start", terminal: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m, s := observedQueue(t)
-			updated, _ := m.handleShortcutAction(actionBack)
-			m = updated.(Model)
-			updated, _ = m.handleShortcutAction(actionOpenImport)
-			m = updated.(Model)
-			if tc.failed || tc.terminal {
-				kind := app.OutcomeFailed
-				if tc.terminal {
-					kind = app.OutcomeSuccess
-				}
-				s.snapshot.Items[0].Status = app.QueueItemTerminal
-				s.snapshot.Items[0].Outcome = &app.ItemOutcome{TorrentID: "a", Kind: kind}
-				s.snapshot.CurrentIndex = 1
-				s.snapshot.Items[1].Status = app.QueueItemActive
-			} else {
-				s.snapshot.Items[0].Status = app.QueueItemResolving
-				if tc.stage == "start" {
-					s.snapshot.Items[0].Status = app.QueueItemActive
-					s.snapshot.Download = &app.DownloadSnapshot{Ref: app.DownloadRef{Generation: 8, GID: "a"}, Download: models.ManagedDownload{GID: "a", Status: models.ManagedDownloadStatusActive}}
-				}
-			}
-			m, next := updateQueue(m, s.snapshot)
-			if m.mode != modeFileBrowser || m.returnMode != modeMain {
-				t.Fatalf("queue result displaced browser navigation: mode=%s return=%s", m.mode, m.returnMode)
-			}
-			if tc.failed || tc.terminal {
-				want := bulkFileFailed
-				if tc.terminal {
-					want = bulkFileSuccess
-				}
-				if m.bulk.Current != 1 || m.bulk.Items[0].Status != want || m.bulk.Items[1].Status != bulkFileActive || next == nil {
-					t.Fatalf("queue result was not routed to its item: current=%d items=%+v", m.bulk.Current, m.bulk.Items)
-				}
-			} else if m.bulk.Current != 0 || next == nil || tc.stage == "start" && (m.download == nil || m.downloadRef != (app.DownloadRef{Generation: 8, GID: "a"})) {
-				t.Fatal("queue start did not install and poll its active download")
-			}
-		})
+func TestQueueProgressAvailableAfterClosingFileBrowser(t *testing.T) {
+	m, s := observedQueue(t)
+	m.width, m.height = 120, 30
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	updated, _ := m.handleShortcutAction(actionOpenImport)
+	s.snapshot.Download = &app.DownloadSnapshot{Ref: app.DownloadRef{Generation: 8, GID: "a"}, Download: models.ManagedDownload{
+		Status: models.ManagedDownloadStatusActive, CompletedLength: 67, TotalLength: 100,
+	}}
+	m, _ = updateQueue(updated.(Model), s.snapshot)
+	if m.mode != modeFileBrowser {
+		t.Fatal("queue progress displaced the file browser")
+	}
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	m, _ = uxRune(m, 'a')
+	if view := renderView(m); m.mode != modeBulkDownload || !strings.Contains(view, "67.0%") {
+		t.Fatalf("returning to the queue lost background progress:\n%s", view)
 	}
 }
 
@@ -534,6 +508,10 @@ func queueOverwriteAfterNavigation(t *testing.T) (Model, *queueServiceSpy) {
 	s.snapshot.AwaitingOverwrite = true
 	s.snapshot.ExistingPath = "/downloads/a.mkv"
 	m, _ = updateQueue(m, s.snapshot)
+	if m.mode != modeFileBrowser || m.pendingDownload == nil {
+		t.Fatal("overwrite displaced the file browser")
+	}
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
 	if m.mode != modeOverwrite || m.pendingDownload == nil || s.startCalls != 0 {
 		t.Fatal("existing file was not held for confirmation")
 	}
@@ -550,12 +528,12 @@ func TestQueueOverwriteRestoresNavigation(t *testing.T) {
 			}
 			updated, cmd := m.Update(tea.KeyPressMsg{Code: key})
 			m = updated.(Model)
-			if m.mode != modeFileBrowser || m.returnMode != modeMain || m.pendingDownload != nil || cmd == nil {
-				t.Fatalf("overwrite did not restore browser and continue queue: mode=%s return=%s current=%d", m.mode, m.returnMode, m.bulk.Current)
+			if m.mode != modeMain || m.returnMode != modeMain || m.pendingDownload != nil || cmd == nil {
+				t.Fatalf("overwrite did not return to list and continue queue: mode=%s return=%s current=%d", m.mode, m.returnMode, m.bulk.Current)
 			}
 			updated, _ = m.Update(cmd())
 			m = updated.(Model)
-			if m.mode != modeFileBrowser || m.bulk.Current != 1 || service.startCalls != 0 || service.decision != (app.QueueDecision{QueueID: 7, ItemIndex: 1, Overwrite: action == "confirm"}) {
+			if m.mode != modeMain || m.bulk.Current != 1 || service.startCalls != 0 || service.decision != (app.QueueDecision{QueueID: 7, ItemIndex: 1, Overwrite: action == "confirm"}) {
 				t.Fatal("overwrite decision lost identity/navigation or drove execution")
 			}
 		})
@@ -567,11 +545,11 @@ func TestStaleQueueOverwriteDoesNotAffectReplacement(t *testing.T) {
 		t.Run(tea.KeyPressMsg{Code: key}.String(), func(t *testing.T) {
 			m, service := queueOverwriteAfterNavigation(t)
 			m.bulk.QueueID++
-			_ = m.resolveDownload(models.DownloadTarget{Link: "replacement"})
+			_ = m.resolveDownload("replacement", models.DownloadTarget{Link: "replacement"})
 			replacementContext, replacementGeneration := m.setup.ctx, m.setup.Generation
 			updated, cmd := m.Update(tea.KeyPressMsg{Code: key})
 			m = updated.(Model)
-			if cmd != nil || m.mode != modeFileBrowser || m.returnMode != modeMain || m.pendingDownload != nil || m.bulk.Current != 1 || m.bulk.Items[1].Status != bulkFileActive || service.startCalls != 0 || service.decision.QueueID != 0 || replacementContext.Err() != nil || m.setup.Generation != replacementGeneration {
+			if cmd != nil || m.mode != modeMain || m.returnMode != modeMain || m.pendingDownload != nil || m.bulk.Current != 1 || m.bulk.Items[1].Status != bulkFileActive || service.startCalls != 0 || service.decision.QueueID != 0 || replacementContext.Err() != nil || m.setup.Generation != replacementGeneration {
 				t.Fatal("obsolete overwrite prompt affected replacement queue or navigation")
 			}
 		})

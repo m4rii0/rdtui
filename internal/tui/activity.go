@@ -10,6 +10,23 @@ import (
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
+func (m Model) standaloneStarting() bool {
+	return m.admission.InFlight && !m.bulk.ownsAdmission()
+}
+
+func (m Model) activityMode() mode {
+	if m.standaloneStarting() {
+		return modeDownload
+	}
+	if m.activityIsQueue() {
+		return modeBulkDownload
+	}
+	if m.download != nil {
+		return modeDownload
+	}
+	return ""
+}
+
 func (m Model) activityIsQueue() bool {
 	b := m.bulk
 	if b == nil || (!b.Starting && b.QueueID == 0) {
@@ -22,7 +39,7 @@ func (m Model) activityIsQueue() bool {
 }
 
 func (m Model) hasActiveWork() bool {
-	return (m.bulk != nil && (m.bulk.Starting || (m.bulk.QueueID != 0 && !m.bulk.isFinished()))) || (m.download != nil && !m.download.IsTerminal())
+	return m.admission.InFlight || m.bulk.ownsAdmission() || (m.download != nil && !m.download.IsTerminal())
 }
 
 func activityBase(md mode) bool {
@@ -43,7 +60,8 @@ func renderActivity(m Model, width int) string {
 		prefix = "a activity · "
 	}
 	text := "No active download"
-	if m.activityIsQueue() {
+	switch m.activityMode() {
+	case modeBulkDownload:
 		b := m.bulk
 		s := b.Snapshot
 		switch {
@@ -51,7 +69,11 @@ func renderActivity(m Model, width int) string {
 			text = "Queue starting"
 		case s.Finished:
 			ok, failed, skipped := b.resultCounts()
-			text = "Queue finished · " + bulkSummaryLine(ok, failed, skipped)
+			state := "Queue finished"
+			if s.StopErr != nil {
+				state = "Queue stopped"
+			}
+			text = state + " · " + bulkSummaryLine(ok, failed, skipped)
 			if canceled := b.canceledCount(); canceled > 0 {
 				text += fmt.Sprintf(" · %d canceled", canceled)
 			}
@@ -66,7 +88,12 @@ func renderActivity(m Model, width int) string {
 		default:
 			text = "Queue waiting"
 		}
-	} else if d := m.download; d != nil {
+	case modeDownload:
+		if m.standaloneStarting() {
+			text = "Starting download"
+			break
+		}
+		d := m.download
 		text = activityDownloadStats(d.Status, d.Progress(), d.DownloadSpeed, d.TotalLength) + " · " + d.Filename
 		if m.observationFailed && !d.IsTerminal() {
 			text = "Status unavailable; retrying · " + text
@@ -87,18 +114,28 @@ func activityDownloadStats(status models.ManagedDownloadStatus, pct float64, spe
 }
 
 func (m Model) openActivity() (tea.Model, tea.Cmd) {
-	target := modeDownload
-	if m.activityIsQueue() {
-		target = modeBulkDownload
-	} else if m.download == nil {
-		return m, nil
+	if target := m.activityMode(); target != "" {
+		m.showDownloadScreen(target)
 	}
-	if m.mode == target {
-		return m, nil
-	}
-	m.activityReturnMode = m.mode
-	m.mode = target
 	return m, nil
+}
+
+func (m Model) activityIssue() string {
+	screen := m.mode
+	if screen != modeBulkDownload && screen != modeDownload {
+		screen = m.activityMode()
+	}
+	switch screen {
+	case modeBulkDownload:
+		if m.bulk != nil && m.bulk.Snapshot.StopErr != nil {
+			return "Queue stopped: " + m.bulk.Snapshot.StopErr.Error()
+		}
+	case modeDownload:
+		if !m.standaloneStarting() && m.download != nil && m.download.IsComplete() && m.downloadBackendErr != nil {
+			return m.downloadBackendErr.Error()
+		}
+	}
+	return ""
 }
 
 func activityFooter(m Model, width int) string {
@@ -106,22 +143,25 @@ func activityFooter(m Model, width int) string {
 	if m.mode == modeMain && m.batchMode {
 		return renderBatchFooter(defs, m, width)
 	}
-	filtered := make([]shortcutDef, 0, len(defs))
-	prefix := "? help"
-	if activityShortcutContext(m.mode) {
-		prefix = "a activity · " + prefix
-	}
+	var primary, filtered []shortcutDef
 	list := m.mode == modeMain || m.mode == modeSearch
-	if list {
-		prefix += " · ↑↓ move"
-	}
 	for _, def := range defs {
 		movement := list && (def.action == actionMoveUp || def.action == actionMoveDown || (def.action == "" && def.binding.Help().Desc == "move"))
-		if def.action != actionOpenActivity && def.action != actionToggleHelp && !movement {
+		if def.action == actionOpenActivity || def.action == actionToggleHelp {
+			primary = append(primary, def)
+		} else if !movement {
 			filtered = append(filtered, def)
 		}
 	}
-	return oneLine(prefix+" · "+renderShortcutFooter(filtered, m), width)
+	var parts []string
+	if len(primary) != 0 {
+		parts = append(parts, renderShortcutFooter(primary, m))
+	}
+	if list {
+		parts = append(parts, "↑↓ move")
+	}
+	parts = append(parts, renderShortcutFooter(filtered, m))
+	return oneLine(strings.Join(parts, " · "), width)
 }
 
 func renderBatchFooter(defs []shortcutDef, m Model, width int) string {

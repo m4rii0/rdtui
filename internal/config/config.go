@@ -19,7 +19,6 @@ type Config struct {
 	DownloadBackend    string `json:"download_backend,omitempty"`
 	Aria2BinaryPath    string `json:"aria2c_path,omitempty"`
 
-	// Optional test overrides.
 	APIBaseURL   string `json:"api_base_url,omitempty"`
 	OAuthBaseURL string `json:"oauth_base_url,omitempty"`
 }

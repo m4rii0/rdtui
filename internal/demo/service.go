@@ -2,9 +2,12 @@ package demo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,21 +24,17 @@ const demoDownloadDir = "/tmp/rdtui-demo"
 // All state lives in memory; nothing touches the network or disk.
 type Service struct {
 	mu       sync.Mutex
-	torrents []torrentEntry
+	torrents []models.TorrentInfo
 	nextID   int
 
+	Runtime   *app.Runtime
 	downloads *app.DownloadCoordinator
 	backend   *demoBackend
 }
 
-type torrentEntry struct {
-	torrent models.Torrent
-	info    models.TorrentInfo
-}
-
 func NewService(parent context.Context) *Service {
-	s := &Service{nextID: 100, backend: &demoBackend{downloadDuration: demoDownloadDuration()}}
-	s.downloads = app.NewDownloadCoordinator(parent, s.backend, demoDownloadDir)
+	s := &Service{Runtime: app.NewRuntime(parent), nextID: 100, backend: &demoBackend{downloadDuration: demoDownloadDuration()}}
+	s.downloads = app.NewDownloadCoordinator(s.Runtime.Context(), s.backend, demoDownloadDir)
 	s.torrents = s.seedData()
 	return s
 }
@@ -81,7 +80,10 @@ func (s *Service) CompleteDeviceFlow(_ context.Context, _ models.DeviceCode) (*m
 
 func (s *Service) OpenFile(_ string) error          { return nil }
 func (s *Service) RevealInDirectory(_ string) error { return nil }
-func (s *Service) Close(ctx context.Context) error  { return s.downloads.Close(ctx) }
+func (s *Service) Close(ctx context.Context) error {
+	s.Runtime.Stop()
+	return errors.Join(s.downloads.Close(ctx), s.Runtime.Wait(ctx))
+}
 
 // ---------------------------------------------------------------------------
 // Torrent CRUD
@@ -91,8 +93,9 @@ func (s *Service) ListTorrents(_ context.Context) ([]models.Torrent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]models.Torrent, len(s.torrents))
-	for i, e := range s.torrents {
-		out[i] = e.torrent
+	for i, info := range s.torrents {
+		out[i] = info.Torrent
+		out[i].Links = slices.Clone(info.Links)
 	}
 	return out, nil
 }
@@ -100,9 +103,11 @@ func (s *Service) ListTorrents(_ context.Context) ([]models.Torrent, error) {
 func (s *Service) TorrentInfo(_ context.Context, id string) (models.TorrentInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, e := range s.torrents {
-		if e.torrent.ID == id {
-			return e.info, nil
+	for _, info := range s.torrents {
+		if info.ID == id {
+			info.Links = slices.Clone(info.Links)
+			info.Files = slices.Clone(info.Files)
+			return info, nil
 		}
 	}
 	return models.TorrentInfo{}, fmt.Errorf("torrent %s not found", id)
@@ -122,7 +127,7 @@ func (s *Service) AddMagnet(_ context.Context, magnet string) (models.AddTorrent
 	}
 
 	entry := s.makeTorrent(id, name, "waiting_files_selection", 0, randSize())
-	s.torrents = append([]torrentEntry{entry}, s.torrents...)
+	s.torrents = slices.Insert(s.torrents, 0, entry)
 	return models.AddTorrentResult{ID: id, URI: "https://api.real-debrid.com/rest/1.0/torrents/info/" + id}, nil
 }
 
@@ -139,7 +144,7 @@ func (s *Service) AddTorrentURL(_ context.Context, remoteURL string) (models.Add
 	}
 
 	entry := s.makeTorrent(id, name, "waiting_files_selection", 0, randSize())
-	s.torrents = append([]torrentEntry{entry}, s.torrents...)
+	s.torrents = slices.Insert(s.torrents, 0, entry)
 	return models.AddTorrentResult{ID: id}, nil
 }
 
@@ -154,31 +159,24 @@ func (s *Service) AddTorrentPath(_ context.Context, path string) (models.AddTorr
 	}
 	name = strings.TrimSuffix(name, ".torrent")
 	entry := s.makeTorrent(id, name, "waiting_files_selection", 0, randSize())
-	s.torrents = append([]torrentEntry{entry}, s.torrents...)
+	s.torrents = slices.Insert(s.torrents, 0, entry)
 	return models.AddTorrentResult{ID: id}, nil
 }
 
 func (s *Service) SelectFiles(_ context.Context, torrentID string, ids []int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i, e := range s.torrents {
-		if e.torrent.ID == torrentID {
-			s.torrents[i].torrent.Status = "downloading"
-			s.torrents[i].torrent.Progress = 0
-			s.torrents[i].info.Status = "downloading"
-			s.torrents[i].info.Progress = 0
-			for j, f := range s.torrents[i].info.Files {
-				selected := false
-				for _, sid := range ids {
-					if f.ID == sid {
-						selected = true
-						break
-					}
-				}
-				s.torrents[i].info.Files[j].Selected = selected
-			}
-			return nil
+	for i := range s.torrents {
+		info := &s.torrents[i]
+		if info.ID != torrentID {
+			continue
 		}
+		info.Status = "downloading"
+		info.Progress = 0
+		for j, file := range info.Files {
+			info.Files[j].Selected = slices.Contains(ids, file.ID)
+		}
+		return nil
 	}
 	return fmt.Errorf("torrent %s not found", torrentID)
 }
@@ -186,9 +184,9 @@ func (s *Service) SelectFiles(_ context.Context, torrentID string, ids []int) er
 func (s *Service) DeleteTorrent(_ context.Context, torrentID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i, e := range s.torrents {
-		if e.torrent.ID == torrentID {
-			s.torrents = append(s.torrents[:i], s.torrents[i+1:]...)
+	for i, info := range s.torrents {
+		if info.ID == torrentID {
+			s.torrents = slices.Delete(s.torrents, i, i+1)
 			return nil
 		}
 	}
@@ -209,12 +207,15 @@ func (s *Service) ResolveDirectURL(_ context.Context, target models.DownloadTarg
 	}, nil
 }
 
-func (s *Service) CopyURL(_ string) (bool, error) {
+func (s *Service) CopyURL(ctx context.Context, _ string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	// Pretend clipboard worked
 	return true, nil
 }
 
-func (s *demoBackend) startDownloadLocked(url, filename string) (models.ManagedDownloadStart, error) {
+func (s *demoBackend) startDownloadLocked(req models.ManagedDownloadRequest) (models.ManagedDownloadStart, error) {
 
 	if s.activeDownload != nil && !s.activeDownload.IsTerminal() {
 		return models.ManagedDownloadStart{Download: *s.activeDownload, Reused: true}, nil
@@ -222,11 +223,12 @@ func (s *demoBackend) startDownloadLocked(url, filename string) (models.ManagedD
 
 	dl := models.ManagedDownload{
 		GID:         fmt.Sprintf("demo-gid-%d", time.Now().UnixNano()),
-		URL:         url,
-		Filename:    filename,
+		URL:         req.URL,
+		Filename:    req.Filename,
 		Status:      models.ManagedDownloadStatusActive,
 		TotalLength: 1_500_000_000,
-		Directory:   "/tmp/rdtui-demo",
+		Directory:   req.Dir,
+		FilePath:    filepath.Join(req.Dir, req.Filename),
 	}
 	s.activeDownload = &dl
 	s.downloadStart = time.Now()
@@ -250,7 +252,6 @@ func (s *demoBackend) downloadStatusLocked() (models.ManagedDownload, bool, erro
 		s.activeDownload.Status = models.ManagedDownloadStatusComplete
 		s.activeDownload.CompletedLength = s.activeDownload.TotalLength
 		s.activeDownload.DownloadSpeed = 0
-		s.activeDownload.FilePath = s.activeDownload.Directory + "/" + s.activeDownload.Filename
 	} else {
 		s.activeDownload.CompletedLength = int64(float64(s.activeDownload.TotalLength) * progress)
 		s.activeDownload.DownloadSpeed = 150_000_000 // ~150 MB/s
@@ -259,8 +260,8 @@ func (s *demoBackend) downloadStatusLocked() (models.ManagedDownload, bool, erro
 	return *s.activeDownload, true, nil
 }
 
-func (s *Service) Start(ctx context.Context, url, filename string) (app.DownloadStart, error) {
-	return s.downloads.Start(ctx, url, filename)
+func (s *Service) StartPrepared(ctx context.Context, prepared app.PreparedDownload, replace bool) (app.DownloadStart, error) {
+	return s.downloads.StartPrepared(ctx, prepared, replace)
 }
 
 func (s *Service) Status(ctx context.Context, ref app.DownloadRef) (app.DownloadSnapshot, error) {
@@ -269,8 +270,8 @@ func (s *Service) Status(ctx context.Context, ref app.DownloadRef) (app.Download
 
 func (s *Service) Current() (app.DownloadSnapshot, bool) { return s.downloads.Current() }
 
-func (s *Service) NewBulkQueue(runtime *app.Runtime) *app.BulkQueue {
-	return app.NewBulkQueue(app.QueueDependencies{Runtime: runtime, Downloads: s.downloads, Prepare: s.PrepareDownload})
+func (s *Service) NewBulkQueue() *app.BulkQueue {
+	return app.NewBulkQueue(app.QueueDependencies{Runtime: s.Runtime, Downloads: s.downloads, Prepare: s.PrepareDownload})
 }
 
 func (s *Service) PrepareDownload(ctx context.Context, target models.DownloadTarget) (app.PreparedDownload, error) {
@@ -304,7 +305,7 @@ func (s *demoBackend) StartDownload(ctx context.Context, req models.ManagedDownl
 		return models.ManagedDownload{}, download.ErrClosed
 	}
 	s.transferContext = ctx
-	started, err := s.startDownloadLocked(req.URL, req.Filename)
+	started, err := s.startDownloadLocked(req)
 	return started.Download, err
 }
 func (s *demoBackend) DownloadStatus(ctx context.Context, gid string) (models.ManagedDownload, error) {
@@ -348,7 +349,7 @@ func demoDownloadDuration() time.Duration {
 // Seed data
 // ---------------------------------------------------------------------------
 
-func (s *Service) seedData() []torrentEntry {
+func (s *Service) seedData() []models.TorrentInfo {
 	type spec struct {
 		name     string
 		status   string
@@ -384,20 +385,19 @@ func (s *Service) seedData() []torrentEntry {
 		{"Debian.12.9.0.Install.Media", "downloaded", 100, 11_100_000_000},
 	}
 
-	entries := make([]torrentEntry, 0, len(seeds))
+	entries := make([]models.TorrentInfo, 0, len(seeds))
 	baseTime := time.Now().Add(-30 * 24 * time.Hour)
 	for i, sp := range seeds {
 		id := fmt.Sprintf("demo-%d", i+1)
 		s.nextID = i + 2
 		entry := s.makeTorrent(id, sp.name, sp.status, sp.progress, sp.bytes)
-		entry.torrent.Added = baseTime.Add(time.Duration(rand.Intn(30*24*60)) * time.Minute)
-		entry.info.Added = entry.torrent.Added
+		entry.Added = baseTime.Add(time.Duration(rand.Intn(30*24*60)) * time.Minute)
 		entries = append(entries, entry)
 	}
 	return entries
 }
 
-func (s *Service) makeTorrent(id, name, status string, progress float64, bytes int64) torrentEntry {
+func (s *Service) makeTorrent(id, name, status string, progress float64, bytes int64) models.TorrentInfo {
 	hash := fmt.Sprintf("%040x", rand.Int63())
 	files := generateFiles(name, bytes)
 
@@ -412,28 +412,24 @@ func (s *Service) makeTorrent(id, name, status string, progress float64, bytes i
 		}
 	}
 
-	t := models.Torrent{
-		ID:       id,
-		Filename: name,
-		Hash:     hash,
-		Bytes:    bytes,
-		Host:     "real-debrid.com",
-		Progress: progress,
-		Status:   status,
-		Added:    time.Now(),
-		Links:    links,
-	}
-
-	info := models.TorrentInfo{
-		Torrent:          t,
+	return models.TorrentInfo{
+		Torrent: models.Torrent{
+			ID:       id,
+			Filename: name,
+			Hash:     hash,
+			Bytes:    bytes,
+			Host:     "real-debrid.com",
+			Progress: progress,
+			Status:   status,
+			Added:    time.Now(),
+			Links:    links,
+		},
 		OriginalFilename: name,
 		OriginalBytes:    bytes,
 		Files:            files,
 		Seeders:          rand.Intn(500) + 1,
 		Speed:            int64(rand.Intn(50_000_000)),
 	}
-
-	return torrentEntry{torrent: t, info: info}
 }
 
 func generateFiles(name string, totalBytes int64) []models.TorrentFile {

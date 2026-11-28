@@ -177,7 +177,8 @@ func TestWindowsDesktopHelperCancellationReapsOwnedChild(t *testing.T) {
 	select {
 	case err := <-done:
 		done <- err // cleanup also joins the early-failure path
-		if !errors.Is(err, context.Canceled) || cmd.ProcessState == nil || !errors.Is(cmd.Process.Kill(), os.ErrProcessDone) {
+		// Run joins Wait, which populates ProcessState on both Unix and Windows.
+		if !errors.Is(err, context.Canceled) || cmd.ProcessState == nil || cmd.ProcessState.Success() {
 			t.Fatalf("helper cancellation was not reaped: %v, %v", err, cmd.ProcessState)
 		}
 	case <-guard.Done():

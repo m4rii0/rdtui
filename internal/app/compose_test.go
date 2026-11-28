@@ -59,7 +59,7 @@ func newCompositionFixture(t *testing.T) *compositionFixture {
 		case "/token":
 			_, _ = io.WriteString(w, `{"access_token":"new-token","refresh_token":"rotated","expires_in":3600,"token_type":"Bearer"}`)
 		case "/device/code":
-			_, _ = io.WriteString(w, `{"device_code":"device","user_code":"code"}`)
+			_, _ = io.WriteString(w, `{"device_code":"device","user_code":"code","interval":5,"expires_in":1800,"verification_url":"https://example.test/device"}`)
 		case "/torrents":
 			_, _ = io.WriteString(w, `[]`)
 		case "/torrents/info/id":
@@ -168,7 +168,7 @@ func TestCompositionUsesInjectedDependencies(t *testing.T) {
 	if !errors.Is(links.ClipboardErr, clipboardErr) || len(links.ResolvedURLs) != 1 || links.ResolvedURLs[0] != "https://download.invalid/file.iso" || links.CopiedURLs != 0 {
 		t.Fatalf("desktop dependency lost: %+v", links)
 	}
-	if _, err := a.Downloads.Start(t.Context(), prepared.URL, prepared.Filename); err != nil {
+	if _, err := a.Downloads.StartPrepared(t.Context(), prepared, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Bulk.Start(t.Context(), BulkPlan{}); !errors.Is(err, ErrActiveDownload) {
@@ -182,7 +182,9 @@ func TestCompositionUsesInjectedDependencies(t *testing.T) {
 
 type failingCompositionDesktop struct{ err error }
 
-func (d failingCompositionDesktop) CopyURL(string) (bool, error)   { return false, d.err }
+func (d failingCompositionDesktop) CopyURL(context.Context, string) (bool, error) {
+	return false, d.err
+}
 func (d failingCompositionDesktop) OpenFile(string) error          { return d.err }
 func (d failingCompositionDesktop) RevealInDirectory(string) error { return d.err }
 

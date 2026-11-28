@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -88,6 +89,96 @@ func TestStartRacingWithShutdown(t *testing.T) {
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func TestOnlyCompleteResponsesPublishToPreparedPath(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		status                     int
+		body, length, contentRange string
+		replace, chunked, success  bool
+	}{
+		{name: "short replacement", status: 200, body: "short", length: "20", replace: true},
+		{name: "partial", status: 206, body: "half", contentRange: "bytes 0-3/8"},
+		{name: "no content", status: 204},
+		{name: "empty object", status: 200, length: "0", success: true},
+		{name: "chunked", status: 200, body: "unmeasured", chunked: true, success: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.length != "" {
+					w.Header().Set("Content-Length", tc.length)
+				}
+				if tc.contentRange != "" {
+					w.Header().Set("Content-Range", tc.contentRange)
+				}
+				w.WriteHeader(tc.status)
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			m := NewManager()
+			dir := t.TempDir()
+			final := filepath.Join(dir, "object")
+			if tc.replace {
+				if err := os.WriteFile(final, []byte("old"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{
+				URL: server.URL, Dir: dir, Filename: "object", Replace: tc.replace,
+			})
+			if err != nil || d.FilePath != final {
+				t.Fatal(d, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			status := d
+			for tick := time.Tick(10 * time.Millisecond); !status.IsTerminal(); {
+				select {
+				case <-tick:
+				case <-ctx.Done():
+					t.Fatal("response did not reach terminal status")
+				}
+				status, err = m.DownloadStatus(ctx, d.GID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if status.IsComplete() != tc.success || status.FilePath != final {
+				t.Fatal(status)
+			}
+			data, readErr := os.ReadFile(final)
+			switch {
+			case tc.success:
+				if readErr != nil || string(data) != tc.body {
+					t.Fatal(string(data), readErr)
+				}
+			case tc.replace:
+				if readErr != nil || string(data) != "old" {
+					t.Fatal(string(data), readErr)
+				}
+			default:
+				if !errors.Is(readErr, os.ErrNotExist) {
+					t.Fatalf("unexpected publication: %q (%v)", data, readErr)
+				}
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if entry.Name() != "object" {
+					t.Fatalf("staging left behind: %s", entry.Name())
+				}
+			}
+		})
+	}
+}
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
@@ -226,6 +317,138 @@ func TestTransferContextCancelsHTTP(t *testing.T) {
 	}
 	if err := m.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type publicationTestBody struct {
+	io.Reader
+	onEOF   func()
+	onClose func() error
+}
+
+func (b publicationTestBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.onEOF()
+	}
+	return n, err
+}
+
+func (b publicationTestBody) Close() error { return b.onClose() }
+
+func TestDirectCancellationRespectsPublicationBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		shutdown, afterCommit bool
+	}{
+		{name: "transfer before commit"},
+		{name: "manager before commit", shutdown: true},
+		{name: "transfer after commit", afterCommit: true},
+		{name: "manager after commit", shutdown: true, afterCommit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deadline, finish := context.WithTimeout(t.Context(), 5*time.Second)
+			defer finish()
+			ctx, cancel := context.WithCancel(deadline)
+			defer cancel()
+			m := NewManager()
+			dir := t.TempDir()
+			t.Cleanup(func() { _ = m.Shutdown(context.Background()) })
+			final := filepath.Join(dir, "file")
+			if err := os.WriteFile(final, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			atBoundary, release := make(chan context.Context, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			m.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body := publicationTestBody{
+					Reader: strings.NewReader("new"),
+					onEOF: func() {
+						atBoundary <- r.Context()
+						<-release
+					},
+					onClose: func() error {
+						// Hold any post-commit cleanup until cancellation, without
+						// requiring the backend to close the body after publishing.
+						if tc.afterCommit {
+							if data, _ := os.ReadFile(final); string(data) == "new" {
+								<-r.Context().Done()
+								return r.Context().Err()
+							}
+						}
+						return r.Context().Err()
+					},
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: body, ContentLength: 3}, nil
+			})
+			d, err := m.StartDownload(ctx, models.ManagedDownloadRequest{
+				URL: "https://example.com/file", Dir: dir, Filename: "file", Replace: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var request context.Context
+			select {
+			case request = <-atBoundary:
+			case <-deadline.Done():
+				t.Fatal("transfer did not reach publication boundary")
+			}
+			want := "old"
+			if tc.afterCommit {
+				unblock()
+				want = "new"
+				// Use the committed file, not the order of body.Close and Publish,
+				// to determine which side of the boundary we are canceling on.
+				for tick := time.Tick(time.Millisecond); ; {
+					data, err := os.ReadFile(final)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if string(data) == want {
+						break
+					}
+					select {
+					case <-tick:
+					case <-deadline.Done():
+						t.Fatal("transfer did not publish")
+					}
+				}
+			}
+			if data, err := os.ReadFile(final); err != nil || string(data) != want {
+				t.Fatalf("before cancellation: got %q, %v; want %q", data, err, want)
+			}
+			done := make(chan error, 1)
+			if tc.shutdown {
+				go func() { done <- m.Shutdown(deadline) }()
+			} else {
+				cancel()
+			}
+			select {
+			case <-request.Done():
+			case <-deadline.Done():
+				t.Fatal("cancellation did not reach download")
+			}
+			unblock()
+			if tc.shutdown {
+				err = <-done
+			} else {
+				err = m.Shutdown(deadline)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := m.DownloadStatus(deadline, d.GID)
+			if err != nil || !status.IsTerminal() || status.IsComplete() != tc.afterCommit {
+				t.Fatalf("completion after cancellation: %+v, %v", status, err)
+			}
+			if !tc.afterCommit && (!status.IsError() || !strings.Contains(status.ErrorMessage, context.Canceled.Error())) {
+				t.Fatalf("unpublished transfer did not report cancellation: %+v", status)
+			}
+			if data, err := os.ReadFile(final); err != nil || string(data) != want {
+				t.Fatalf("after cancellation: got %q, %v; want %q", data, err, want)
+			}
+		})
 	}
 }
 

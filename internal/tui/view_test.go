@@ -8,30 +8,24 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
-func TestTorrentListWindowKeepsSelectionVisible(t *testing.T) {
-	start, end := torrentListWindow(100, 50, 10)
-	if start > 50 || end <= 50 {
-		t.Fatalf("selection not visible: start=%d end=%d", start, end)
+func TestTorrentListKeepsSelectionVisibleAndFillsViewport(t *testing.T) {
+	var m Model
+	for i := range 20 {
+		m.torrents = append(m.torrents, models.Torrent{Filename: fmt.Sprintf("file-%02d", i)})
 	}
-	if end-start != 10 {
-		t.Fatalf("window size = %d, want 10", end-start)
-	}
-}
-
-func TestTorrentListWindowClampsToStart(t *testing.T) {
-	start, end := torrentListWindow(20, 1, 8)
-	if start != 0 || end != 8 {
-		t.Fatalf("window = (%d,%d), want (0,8)", start, end)
-	}
-}
-
-func TestTorrentListWindowClampsToEnd(t *testing.T) {
-	start, end := torrentListWindow(20, 19, 8)
-	if start != 12 || end != 20 {
-		t.Fatalf("window = (%d,%d), want (12,20)", start, end)
+	for _, selected := range []int{1, 10, 19} {
+		m.selectedIdx = selected
+		view := ansi.Strip(renderTorrentList(m, 100, 11))
+		if !strings.Contains(view, fmt.Sprintf("file-%02d", selected)) || strings.Count(view, "file-") != 8 {
+			t.Fatalf("selection %d not visible in a full eight-row list:\n%s", selected, view)
+		}
+		if selected == 1 && !strings.Contains(view, "file-00") {
+			t.Fatal("scrolled past the first file at the top of the list")
+		}
 	}
 }
 
@@ -128,22 +122,19 @@ func TestTableColumnsWidthsSumValid(t *testing.T) {
 func TestRenderTableHeaderShowsSortArrow(t *testing.T) {
 	cols := tableColumns(80, false)
 
-	h := renderTableHeader(cols, colAdded, false, 80)
-	if !strings.Contains(h, "↓") {
+	h := ansi.Strip(renderTableHeader(cols, colAdded, false, 80))
+	if !strings.Contains(h, "Added↓") {
 		t.Fatal("descending sort should show ↓")
 	}
 
-	h = renderTableHeader(cols, colAdded, true, 80)
-	if !strings.Contains(h, "↑") {
+	h = ansi.Strip(renderTableHeader(cols, colAdded, true, 80))
+	if !strings.Contains(h, "Added↑") {
 		t.Fatal("ascending sort should show ↑")
 	}
 
-	h = renderTableHeader(cols, colSize, false, 80)
-	if strings.Contains(h, "↓") {
-		glyphs := strings.Count(h, "↓") + strings.Count(h, "↑")
-		if glyphs > 1 {
-			t.Fatal("only the sorted column should have an arrow")
-		}
+	h = ansi.Strip(renderTableHeader(cols, colSize, false, 80))
+	if !strings.Contains(h, "Size↓") || strings.Count(h, "↓")+strings.Count(h, "↑") != 1 {
+		t.Fatalf("want one descending size arrow in %q", h)
 	}
 }
 
@@ -165,12 +156,15 @@ func TestPadVisual(t *testing.T) {
 }
 
 func TestFootersMentionManagedDownload(t *testing.T) {
-	main := Model{runtime: newTestRuntime(t), mode: modeMain, torrents: []models.Torrent{{ID: "a", Status: "downloaded"}}, selectedIdx: 0}
-	if got := ansi.Strip(listFooter(main)); !strings.Contains(got, "d download") {
-		t.Fatalf("listFooter() = %q, want managed download hint", got)
+	m := Model{runtime: newTestRuntime(t), mode: modeMain, width: 320, height: 30, torrents: []models.Torrent{{ID: "a", Status: "downloaded"}}}
+	if got := ansi.Strip(renderView(m)); !strings.Contains(got, "d download") {
+		t.Fatalf("main view = %q, want managed download hint", got)
 	}
-	if got := ansi.Strip(detailFooter()); !strings.Contains(got, "d download") {
-		t.Fatalf("detailFooter() = %q, want managed download hint", got)
+	m.mode, m.detail = modeDetail, &models.TorrentInfo{
+		Torrent: models.Torrent{ID: "a", Status: "downloaded"},
+	}
+	if got := ansi.Strip(renderView(m)); !strings.Contains(got, "d download") {
+		t.Fatalf("detail view = %q, want managed download hint", got)
 	}
 }
 
@@ -190,23 +184,25 @@ func TestVersionRenderersDoNotPrefixEmbeddedTag(t *testing.T) {
 
 func TestListFooterDimsUnavailableActions(t *testing.T) {
 	m := Model{runtime: newTestRuntime(t), mode: modeMain, torrents: []models.Torrent{{ID: "a", Status: "queued"}}, selectedIdx: 0}
-	got := ansi.Strip(listFooter(m))
+	m.width, m.height = 320, 30
+	got := ansi.Strip(renderView(m))
 	if !strings.Contains(got, "d download") {
-		t.Fatalf("listFooter() = %q, should keep download visible for unfinished torrent", got)
+		t.Fatalf("list view = %q, should keep download visible for unfinished torrent", got)
 	}
 	if !strings.Contains(got, "y copy") {
-		t.Fatalf("listFooter() = %q, should keep copy visible for unfinished torrent", got)
+		t.Fatalf("list view = %q, should keep copy visible for unfinished torrent", got)
 	}
 }
 
 func TestSearchFooterHidesUnrelatedActions(t *testing.T) {
-	m := Model{runtime: newTestRuntime(t), mode: modeSearch}
-	got := ansi.Strip(listFooter(m))
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.width, m.height = modeSearch, 160, 24
+	got := ansi.Strip(renderView(m))
 	if !strings.Contains(got, "esc clear") || !strings.Contains(got, "enter keep") {
-		t.Fatalf("listFooter() = %q, want search actions", got)
+		t.Fatalf("search view = %q, want search actions", got)
 	}
-	if strings.Contains(got, "x delete") || strings.Contains(got, "d download") {
-		t.Fatalf("listFooter() = %q, should hide unrelated list actions", got)
+	if strings.Contains(got, "x delete") || strings.Contains(got, "d download") || strings.Contains(got, "? help") {
+		t.Fatalf("search view = %q, should hide unavailable shortcuts", got)
 	}
 }
 
@@ -270,7 +266,8 @@ func TestBatchFooterShowsBulkDownloadActionWhenUnavailable(t *testing.T) {
 		batchSelected: map[string]bool{"a": true},
 		torrents:      []models.Torrent{{ID: "a", Status: "downloaded"}},
 	}
-	footer := ansi.Strip(listFooter(m))
+	m.width, m.height = 320, 30
+	footer := ansi.Strip(renderView(m))
 	if !strings.Contains(footer, "d download") {
 		t.Fatalf("footer = %q, want dimmed bulk download action visible", footer)
 	}
@@ -286,7 +283,8 @@ func TestBatchFooterShowsBulkFileSelectionActionWhenUnavailable(t *testing.T) {
 		batchSelected: map[string]bool{"a": true},
 		torrents:      []models.Torrent{{ID: "a", Status: "downloaded"}},
 	}
-	footer := ansi.Strip(listFooter(m))
+	m.width, m.height = 320, 30
+	footer := ansi.Strip(renderView(m))
 	if !strings.Contains(footer, "s select") {
 		t.Fatalf("footer = %q, want bulk file selection action visible", footer)
 	}
@@ -404,16 +402,19 @@ func TestHelpOverlayKeepsUnavailableMainActionsVisible(t *testing.T) {
 }
 
 func TestDownloadFooterMentionsTorrentDeleteWhenAvailable(t *testing.T) {
-	got := ansi.Strip(downloadFooter(&models.ManagedDownload{Status: models.ManagedDownloadStatusComplete}, true))
-	if !strings.Contains(got, "x delete torrent") {
-		t.Fatalf("downloadFooter() = %q, want delete torrent hint", got)
+	m := Model{mode: modeDownload, width: 200, height: 30, downloadTorrentID: "torrent",
+		downloadRef: app.DownloadRef{Generation: 1, GID: "complete"},
+		download:    &models.ManagedDownload{Status: models.ManagedDownloadStatusComplete}}
+	if got := renderView(m); !strings.Contains(got, footerKeyStyle.Render("x")+" "+footerDescStyle.Render("delete torrent")) {
+		t.Fatalf("download view = %q, want enabled delete torrent hint", got)
 	}
 }
 
 func TestDownloadFooterKeepsCompletionActionsVisibleWhileActive(t *testing.T) {
-	got := ansi.Strip(downloadFooter(&models.ManagedDownload{Status: models.ManagedDownloadStatusActive}, false))
+	m := Model{mode: modeDownload, width: 200, height: 30, download: &models.ManagedDownload{Status: models.ManagedDownloadStatusActive}}
+	got := ansi.Strip(renderView(m))
 	if !strings.Contains(got, "o open") || !strings.Contains(got, "s reveal") || !strings.Contains(got, "x delete torrent") {
-		t.Fatalf("downloadFooter() = %q, want completion actions still visible", got)
+		t.Fatalf("download view = %q, want completion actions still visible", got)
 	}
 }
 

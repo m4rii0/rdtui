@@ -15,7 +15,7 @@ func renderOverlayOnBackground(bg, popup string, termW, termH int) string {
 	if termH <= 0 {
 		termH = 24
 	}
-	if termW < 40 || termH < 12 {
+	if compactViewport(termW, termH) {
 		return popup
 	}
 
@@ -94,6 +94,17 @@ func isPopupMode(m mode) bool {
 }
 
 func renderPopupContent(m Model) string {
+	if m.missingPickerSource() {
+		message := pickerSourceUnavailable
+		if compactViewport(m.width, m.height) {
+			if m.width > 0 && m.width < len(message) {
+				message = "Source unavailable"
+			}
+			return errorStyle.Render(message) + "\n" + popupShortcutFooter(m)
+		}
+		width, _ := popupSize(m.width, m.height)
+		return popupBox(errorStyle.Render(message), popupShortcutFooter(m), width-4, false)
+	}
 	switch m.mode {
 	case modeSort, modeQuitConfirm:
 		return renderNavigationPopup(m)
@@ -196,7 +207,7 @@ func renderSelectFilesPopup(m Model) string {
 
 	var lines []string
 	visibleH := max(1, popupW/3-6)
-	start, end := fileListWindow(total, m.selector.Cursor, visibleH)
+	start, end := listWindow(total, m.selector.Cursor, visibleH)
 	for idx := start; idx < end; idx++ {
 		file := files[idx]
 		cursor := "  "
@@ -210,8 +221,12 @@ func renderSelectFilesPopup(m Model) string {
 		lines = append(lines, fmt.Sprintf("%s%s %s (%s)", cursor, marker, file.Path, humanBytes(file.Bytes)))
 	}
 
-	content := strings.Join(lines, "\n")
-	content += "\n\n" + popupShortcutFooter(m)
+	if m.pickerCheck.InFlight {
+		lines = append(lines, "", mutedStyle.Render("Checking source torrent..."))
+	} else if m.errText != "" {
+		lines = append(lines, "", errorStyle.Render(m.errText))
+	}
+	content := strings.Join(lines, "\n") + "\n\n" + popupShortcutFooter(m)
 	return popupBox(title, content, innerW, false)
 }
 
@@ -293,6 +308,11 @@ func renderTargetPickerPopup(m Model) string {
 		}
 		lines = append(lines, prefix+truncateLine(label, innerW-4))
 	}
+	if m.pickerCheck.InFlight {
+		lines = append(lines, "", mutedStyle.Render("Checking source torrent..."))
+	} else if m.errText != "" {
+		lines = append(lines, "", errorStyle.Render(m.errText))
+	}
 	lines = append(lines, "", popupShortcutFooter(m))
 	return popupBox(title, strings.Join(lines, "\n"), innerW, false)
 }
@@ -360,19 +380,4 @@ func constrainedInputView(m Model, width int) string {
 	m.input.SetCursor(m.input.Position())
 	view := ansi.Strip(strings.ReplaceAll(m.input.View(), "\n", " "))
 	return truncateLine(view, width)
-}
-
-func fileListWindow(total, selected, visible int) (int, int) {
-	if visible <= 0 || total <= visible {
-		return 0, total
-	}
-	start := selected - visible/2
-	if start < 0 {
-		start = 0
-	}
-	maxStart := total - visible
-	if start > maxStart {
-		start = maxStart
-	}
-	return start, start + visible
 }

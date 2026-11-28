@@ -27,7 +27,7 @@ func TestServiceBulkQueueSharesSingleDownloadAdmission(t *testing.T) {
 	svc := serviceWithBackend(t, &fakeDownloadManager{startDownload: func(context.Context, models.ManagedDownloadRequest) (models.ManagedDownload, error) {
 		return models.ManagedDownload{GID: "single", Status: models.ManagedDownloadStatusActive}, nil
 	}})
-	started, err := svc.Start(t.Context(), "https://example.com/single", "single")
+	started, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/single", Filename: "single"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestStartManagedDownloadUsesConfiguredDirAndFilename(t *testing.T) {
 
 	svc := serviceWithBackend(t, fake)
 
-	started, err := svc.Start(t.Context(), "https://example.com/file.zip", "")
+	started, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/file.zip"}, false)
 	if err != nil {
 		t.Fatalf("StartManagedDownload() error = %v", err)
 	}
@@ -113,11 +113,11 @@ func TestStartManagedDownloadReusesActiveSession(t *testing.T) {
 	}
 
 	svc := serviceWithBackend(t, fake)
-	if _, err := svc.Start(t.Context(), "https://example.com/first.zip", "first.zip"); err != nil {
+	if _, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/first.zip", Filename: "first.zip"}, false); err != nil {
 		t.Fatal(err)
 	}
 
-	started, err := svc.Start(t.Context(), "https://example.com/other.zip", "other.zip")
+	started, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/other.zip", Filename: "other.zip"}, false)
 	if err != nil {
 		t.Fatalf("StartManagedDownload() error = %v", err)
 	}
@@ -142,11 +142,11 @@ func TestStartManagedDownloadRefreshesCompletionWithoutPolling(t *testing.T) {
 		},
 	}
 	svc := serviceWithBackend(t, fake)
-	if _, err := svc.Start(t.Context(), "https://example.com/first.zip", ""); err != nil {
+	if _, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/first.zip"}, false); err != nil {
 		t.Fatal(err)
 	}
 	// The single-download view was left, so no status polling observed completion.
-	second, err := svc.Start(t.Context(), "https://example.com/second.zip", "")
+	second, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/second.zip"}, false)
 	if err != nil || second.Reused || second.Snapshot.Download.GID != "second.zip" || second.Snapshot.Download.URL != "https://example.com/second.zip" || second.Snapshot.Download.Filename != "second.zip" || fake.startCalls.Load() != 2 {
 		t.Fatalf("unpolled completion reopened the previous transfer: %+v, %v, starts=%d", second, err, fake.startCalls.Load())
 	}
@@ -162,11 +162,11 @@ func TestIdentityStartRefreshesUnobservedCompletion(t *testing.T) {
 		},
 	}
 	svc := serviceWithBackend(t, fake)
-	first, err := svc.Start(t.Context(), "https://example.com/first.zip", "")
+	first, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/first.zip"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := svc.Start(t.Context(), "https://example.com/second.zip", "")
+	second, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/second.zip"}, false)
 	if err != nil || second.Reused || second.Snapshot.Ref.Generation <= first.Snapshot.Ref.Generation || second.Snapshot.Ref.GID != "second.zip" {
 		t.Fatalf("reopened unobserved completion: %+v, %v", second, err)
 	}
@@ -188,7 +188,7 @@ func TestManagedDownloadStatusPreservesCachedMetadata(t *testing.T) {
 	}
 
 	svc := serviceWithBackend(t, fake)
-	if _, err := svc.Start(t.Context(), "https://example.com/file.zip", "file.zip"); err != nil {
+	if _, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/file.zip", Filename: "file.zip"}, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -220,7 +220,7 @@ func TestServiceStatusFailureKeepsActiveDownload(t *testing.T) {
 		},
 	}
 	svc := serviceWithBackend(t, fake)
-	first, err := svc.Start(t.Context(), "https://example.com/file.zip", "")
+	first, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/file.zip"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestServiceStatusFailureKeepsActiveDownload(t *testing.T) {
 	if !errors.Is(err, transient) || !ok || status != first.Snapshot.Download {
 		t.Fatalf("query error changed active download: %+v, %v, %v", status, ok, err)
 	}
-	second, err := svc.Start(t.Context(), "https://example.com/other", "")
+	second, err := svc.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/other"}, false)
 	if err != nil || !second.Reused || second.Snapshot.Download.GID != first.Snapshot.Download.GID || fake.startCalls.Load() != 1 {
 		t.Fatalf("query failure admitted a second download: %+v, %v", second, err)
 	}

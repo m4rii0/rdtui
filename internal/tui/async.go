@@ -49,6 +49,8 @@ const (
 	authFeature asyncFeature = iota
 	listFeature
 	setupFeature
+	admissionFeature
+	pickerFeature
 )
 
 type queueIdentity struct {
@@ -75,6 +77,10 @@ func (m *Model) feature(feature asyncFeature) *asyncRequest {
 		return &m.auth
 	case listFeature:
 		return &m.list
+	case admissionFeature:
+		return &m.admission
+	case pickerFeature:
+		return &m.pickerCheck
 	default:
 		return &m.setup
 	}
@@ -102,19 +108,13 @@ func (m *Model) refresh() tea.Cmd {
 	return m.beginFeature(listFeature, func(ctx context.Context) tea.Cmd { return refreshCmd(ctx, m.runtime, m.torrentService) })
 }
 
-func (m *Model) resolveDownload(target models.DownloadTarget) tea.Cmd {
-	return m.beginFeature(setupFeature, func(ctx context.Context) tea.Cmd {
-		return resolveDownloadCmd(ctx, m.runtime, m.prepareDownload, target)
-	})
-}
-
 func (m *Model) requestDetail(id string) tea.Cmd {
 	ctx, request := m.detailRequest.begin(m.runtime.Context())
 	return detailCmd(ctx, runtimeDetailReader{m.runtime, m.torrentService}, id, request)
 }
 
 func (m *Model) pollDownload() tea.Cmd {
-	if m.bulk != nil && m.bulk.QueueID != 0 && !m.bulk.isFinished() {
+	if m.observationPaused || m.bulk.ownsAdmission() {
 		return nil
 	}
 	if m.downloadPoll.InFlight || m.download == nil || m.download.IsTerminal() || m.runtime.Context().Err() != nil {

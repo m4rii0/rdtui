@@ -2,6 +2,10 @@ package tui
 
 import "strings"
 
+func compactViewport(width, height int) bool {
+	return (width > 0 && width < 40) || (height > 0 && height < 12)
+}
+
 func mainTableHeight(_, height int) int {
 	if height <= 0 {
 		height = 24
@@ -21,6 +25,9 @@ func renderFeedback(m Model, width int) string {
 	}
 	if m.flash.message != "" {
 		return oneLine(renderFlash(m), width)
+	}
+	if issue := m.activityIssue(); issue != "" {
+		return oneLine(errorStyle.Render("✗ "+issue), width)
 	}
 	if m.status != "" {
 		return oneLine(mutedStyle.Render("▸ "+m.status), width)
@@ -49,6 +56,8 @@ func renderCompactMain(m Model) string {
 	switch {
 	case m.mode == modeDetail && m.detail != nil:
 		lines = append(lines, statusLabelForSearch(m.detail.Status)+" "+m.detail.Filename)
+	case m.mode == modeDownload && m.standaloneStarting():
+		lines = append(lines, "Starting download")
 	case m.mode == modeDownload && m.download != nil:
 		lines = append(lines, string(m.download.Status)+" "+m.download.Filename)
 	case m.mode == modeBulkDownload:

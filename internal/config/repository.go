@@ -3,7 +3,11 @@ package config
 import (
 	"cmp"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/m4rii0/rdtui/internal/realdebrid"
@@ -39,14 +43,43 @@ func Resolve(prefs Config, overrides Overrides, home string) (EffectiveConfig, e
 	if models.DownloadBackend(prefs.DownloadBackend) == models.DownloadBackendAria2 {
 		backend = models.DownloadBackendAria2
 	}
-	return EffectiveConfig{
+	cfg := EffectiveConfig{
 		PrivateToken:       cmp.Or(overrides.PrivateToken, prefs.PrivateToken),
 		DefaultDownloadDir: dir,
 		DownloadBackend:    backend,
 		Aria2BinaryPath:    prefs.Aria2BinaryPath,
 		APIBaseURL:         cmp.Or(overrides.APIBaseURL, prefs.APIBaseURL, realdebrid.DefaultAPIBaseURL),
 		OAuthBaseURL:       cmp.Or(overrides.OAuthBaseURL, prefs.OAuthBaseURL, realdebrid.DefaultOAuthBaseURL),
-	}, nil
+	}
+	if err := validateEndpoint("api_base_url", cfg.APIBaseURL); err != nil {
+		return EffectiveConfig{}, err
+	}
+	if err := validateEndpoint("oauth_base_url", cfg.OAuthBaseURL); err != nil {
+		return EffectiveConfig{}, err
+	}
+	return cfg, nil
+}
+
+func validateEndpoint(setting, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("%s must be an absolute HTTP(S) base URL without credentials, query or fragment", setting)
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(u.Host, "[") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || strings.ContainsAny(host, "[]") {
+			return fmt.Errorf("%s must use a valid bracketed IPv6 address", setting)
+		}
+	} else if strings.ContainsAny(host, "[]:") {
+		return fmt.Errorf("%s must use a valid host; IPv6 addresses must be bracketed", setting)
+	}
+	if port := u.Port(); port != "" {
+		if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+			return fmt.Errorf("%s must use a port from 1 to 65535", setting)
+		}
+	}
+	return nil
 }
 
 type PreferenceStore interface {

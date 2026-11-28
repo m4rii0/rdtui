@@ -3,35 +3,13 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 )
-
-func TestSplitPathInput(t *testing.T) {
-	sep := string(os.PathSeparator)
-	for _, tt := range []struct {
-		raw    string
-		dir    string
-		prefix string
-	}{
-		{raw: "", dir: "."},
-		{raw: "file", dir: ".", prefix: "file"},
-		{raw: sep},
-		{raw: sep + "file", prefix: "file"},
-		{raw: "dir" + sep, dir: "dir"},
-		{raw: "dir" + sep + "sub" + sep + "file", dir: "dir" + sep + "sub", prefix: "file"},
-		{raw: "dir" + sep + sep + "file", dir: "dir" + sep, prefix: "file"},
-	} {
-		t.Run(tt.raw, func(t *testing.T) {
-			dir, prefix := splitPathInput(tt.raw)
-			if dir != tt.dir || prefix != tt.prefix {
-				t.Errorf("splitPathInput(%q) = (%q, %q), want (%q, %q)", tt.raw, dir, prefix, tt.dir, tt.prefix)
-			}
-		})
-	}
-}
 
 func TestFilepathBase(t *testing.T) {
 	for _, tt := range []struct{ path, want string }{
@@ -69,21 +47,97 @@ func TestBrowserSortsDirectoriesBeforeTorrentFiles(t *testing.T) {
 	if msg.err != nil {
 		t.Fatal(msg.err)
 	}
+	b.handleReadDir(msg)
 	want := []string{"..", "A-dir", "z-dir", "a.torrent", "B.torrent"}
 	var names []string
-	for _, entry := range msg.entries {
+	for _, entry := range b.Entries {
 		names = append(names, entry.Name)
 	}
 	if !slices.Equal(names, want) {
 		t.Errorf("directory entries = %v, want %v", names, want)
 	}
-	b.startEditing()
+	if cmd := b.startEditing(); cmd != nil {
+		t.Fatal("editing requested a second read of the listed directory")
+	}
 	names = nil
 	for _, entry := range b.editCompletions {
 		names = append(names, entry.Name)
 	}
 	if !slices.Equal(names, want[1:]) {
 		t.Errorf("completions = %v, want %v", names, want[1:])
+	}
+}
+
+func TestBrowserCompletesDirectorySymlinkFromListedSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	target := t.TempDir()
+	link := filepath.Join(dir, "Linked")
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("directory symlink unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
+	read := m.browser.readDirCmd()
+	updated, _ := m.Update(read())
+	m = updated.(Model)
+	if view := m.browser.view(100, 20); !strings.Contains(view, "Linked/") {
+		t.Fatalf("symlink missing from directory list: %s", view)
+	}
+	m, _ = uxRune(m, '/')
+	m, _ = uxRune(m, 'l')
+	if view := m.browser.view(100, 20); !strings.Contains(view, "Linked/") {
+		t.Fatalf("symlink missing from prefix matches: %s", view)
+	}
+	m, read = uxPress(m, tea.KeyPressMsg{Code: tea.KeyTab})
+	if read == nil {
+		t.Fatal("completing a directory did not request its entries asynchronously")
+	}
+	if err := os.WriteFile(filepath.Join(target, "late.torrent"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ = m.Update(read())
+	m, _ = uxPress(updated.(Model), tea.KeyPressMsg{Code: tea.KeyTab})
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := browserImportablePaths(m.browser); !slices.Equal(got, []string{filepath.Join(link, "late.torrent")}) {
+		t.Fatalf("selected paths through symlink: %v", got)
+	}
+}
+
+func TestBrowserOlderReadCannotHideNewEntries(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".hidden.torrent"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
+	older := m.browser.readDirCmd()()
+	m, newer := uxRune(m, 'H')
+	updated, _ := m.Update(newer())
+	updated, _ = updated.(Model).Update(older)
+	m = updated.(Model)
+	if view := m.browser.view(100, 20); !strings.Contains(view, ".hidden.torrent") {
+		t.Fatalf("older result hid the new entry: %s", view)
+	}
+	m, _ = uxRune(m, '/')
+	if view := m.browser.view(100, 20); !strings.Contains(view, ".hidden.torrent") {
+		t.Fatalf("older result hid the new completion: %s", view)
+	}
+}
+
+func TestBrowserRereadIgnoresOlderResultWithSameOptions(t *testing.T) {
+	dir := t.TempDir()
+	b := newFileBrowser(dir)
+	old := b.readDirCmd()().(browserReadDirMsg)
+	if err := os.WriteFile(filepath.Join(dir, "new.torrent"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.handleReadDir(b.readDirCmd()().(browserReadDirMsg))
+	b.handleReadDir(old)
+	if view := b.view(100, 20); !strings.Contains(view, "new.torrent") {
+		t.Fatalf("stale result superseded a reread: %s", view)
 	}
 }
 
@@ -141,5 +195,82 @@ func TestBrowserCtrlAIgnoresPreviousDirectoryWhileLoadingAndOnError(t *testing.T
 	m, _ = uxPress(updated.(Model), ctrlA)
 	if got := browserImportablePaths(m.browser); !slices.Equal(got, []string{other}) {
 		t.Fatalf("Ctrl+A after a directory error changed the import selection: %v", got)
+	}
+}
+
+func TestBrowserPathConfirmationRetriesFailedRead(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "not-yet-created")
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
+	m, read := uxRune(m, '/')
+	updated, _ := m.Update(read())
+	m = updated.(Model)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "found.torrent"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	m, retry := uxPress(m, enter)
+	if retry == nil {
+		t.Fatal("confirmation reused a completed directory read failure")
+	}
+	m, duplicate := uxPress(m, enter)
+	if duplicate != nil {
+		t.Fatal("confirmation restarted an in-flight retry")
+	}
+	updated, _ = m.Update(retry())
+	m, duplicate = uxPress(updated.(Model), enter)
+	if duplicate != nil || m.browser.Err != "" || len(m.browser.Entries) != 2 || m.browser.Entries[1].Name != "found.torrent" {
+		t.Fatalf("confirmation did not reuse the successful read: error=%q entries=%v", m.browser.Err, m.browser.Entries)
+	}
+}
+
+func TestBrowserCompletionKeysWaitForDirectoryRead(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "ready.torrent")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
+	m, read := uxRune(m, '/')
+	updated, _ := m.Update(tea.PasteMsg{Content: "ready.torrent"})
+	m = updated.(Model)
+	if m.browser.pathInput.Value() != file || read == nil {
+		t.Fatalf("fixture did not start a read for %q", m.browser.pathInput.Value())
+	}
+	for _, key := range []rune{tea.KeyTab, tea.KeyUp, tea.KeyDown, tea.KeyEnter} {
+		var cmd tea.Cmd
+		m, cmd = uxPress(m, tea.KeyPressMsg{Code: key})
+		if cmd != nil || !m.browser.EditingPath || len(m.browser.Selected) != 0 || m.browser.pathInput.Value() != file {
+			t.Fatalf("key %v acted on a pending directory read", key)
+		}
+	}
+	updated, _ = m.Update(read())
+	m, _ = uxPress(updated.(Model), tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.browser.EditingPath || !slices.Equal(browserImportablePaths(m.browser), []string{file}) {
+		t.Fatalf("ready completion did not select %q", file)
+	}
+}
+
+func TestBrowserClipboardReplyIsScopedToPathEdit(t *testing.T) {
+	dir := t.TempDir()
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
+	m, _ = uxRune(m, '/')
+	delayed := browserEditInputMsg{session: m.browser.editSession, msg: tea.PasteMsg{Content: "first-edit.torrent"}}
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	m, _ = uxRune(m, '/')
+	before := m.browser.pathInput.Value()
+	updated, _ := m.Update(delayed)
+	m = updated.(Model)
+	if m.browser.pathInput.Value() != before {
+		t.Fatalf("old clipboard result changed the next edit: %q", m.browser.pathInput.Value())
+	}
+	updated, _ = m.Update(browserEditInputMsg{session: m.browser.editSession, msg: tea.PasteMsg{Content: "current.torrent"}})
+	if got := updated.(Model).browser.pathInput.Value(); got != filepath.Join(dir, "current.torrent") {
+		t.Fatalf("current clipboard result was not applied: %q", got)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/internal/config"
 	"github.com/m4rii0/rdtui/internal/download"
+	"github.com/m4rii0/rdtui/pkg/models"
 )
 
 // Only isolated PATH fixtures are run: never the user's clipboard or desktop.
@@ -79,7 +80,7 @@ func TestProductionDesktopStopsAndReapsWithApplication(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				release() // also drains the deliberately broken implementation on RED
+				release()
 				cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 				defer cancel()
 				if err := application.Close(cleanup); err != nil {
@@ -95,7 +96,7 @@ func TestProductionDesktopStopsAndReapsWithApplication(t *testing.T) {
 				var err error
 				switch action {
 				case "copy":
-					_, err = application.Desktop.CopyURL("https://example.invalid/fixture")
+					_, err = application.Desktop.CopyURL(t.Context(), "https://example.invalid/fixture")
 				case "open":
 					err = application.Desktop.OpenFile(path)
 				case "reveal":
@@ -118,6 +119,61 @@ func TestProductionDesktopStopsAndReapsWithApplication(t *testing.T) {
 				t.Fatalf("owned helper not reaped: %v", err)
 			}
 		})
+	}
+}
+
+type clipboardLinkAPI struct{ app.BatchAPI }
+
+func (clipboardLinkAPI) UnrestrictLink(_ context.Context, link string) (models.UnrestrictedLink, error) {
+	return models.UnrestrictedLink{Download: link}, nil
+}
+
+func TestClipboardCancelsWithOperation(t *testing.T) {
+	entered, release := gatedDesktopHelper(t, "wl-copy")
+	defer release()
+	dir := os.Getenv("PATH")
+	fallback := filepath.Join(dir, "fallback")
+	t.Setenv("DESKTOP_FALLBACK", fallback)
+	if err := os.WriteFile(filepath.Join(dir, "xclip"), []byte("#!/bin/sh\n: > \"$DESKTOP_FALLBACK\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	desktop := download.NewSystemDesktop(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	batch := app.NewBatchService(clipboardLinkAPI{}, desktop, nil)
+	result := make(chan app.LinkBatchResult, 1)
+	go func() {
+		result <- batch.CopyLinks(ctx, []app.LinkRequest{{Target: models.DownloadTarget{Link: "https://example.invalid/fixture"}, Eligible: true}})
+	}()
+	pid := entered()
+	cancel()
+	select {
+	case got := <-result:
+		if !errors.Is(got.Err, context.Canceled) || !errors.Is(got.ClipboardErr, context.Canceled) || got.CopiedURLs != 0 || len(got.ResolvedURLs) != 1 {
+			t.Fatalf("canceled copy: %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("clipboard helper ignored operation cancellation")
+	}
+	if _, err := os.Stat(fallback); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fallback after cancellation: %v", err)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("helper not reaped: %v", err)
+	}
+}
+
+func TestClipboardDistinguishesMissingFromFailedHelpers(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if copied, err := download.CopyURLContext(t.Context(), "value"); copied || err != nil {
+		t.Fatalf("no clipboard helpers: copied=%t err=%v", copied, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "wl-copy"), []byte("#!/bin/sh\nexit 42\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if copied, err := download.CopyURLContext(t.Context(), "value"); copied || err == nil {
+		t.Fatalf("failed clipboard helper: copied=%t err=%v", copied, err)
 	}
 }
 

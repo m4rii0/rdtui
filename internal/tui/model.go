@@ -86,15 +86,17 @@ type batchResultMsg struct {
 }
 
 type selectFilesState struct {
-	Cursor   int
-	Files    []models.TorrentFile
-	Selected map[int]bool
+	TorrentID string
+	Cursor    int
+	Files     []models.TorrentFile
+	Selected  map[int]bool
 }
 
 type targetPickerState struct {
-	Cursor int
-	Action handoffAction
-	Items  []models.DownloadTarget
+	TorrentID string
+	Cursor    int
+	Action    handoffAction
+	Items     []models.DownloadTarget
 }
 
 type Model struct {
@@ -120,20 +122,18 @@ type Model struct {
 	spinner            spinner.Model
 	helpVisible        bool
 	helpOffset         int
-	activityReturnMode mode
+	transferReturnMode mode
 	quitReturnMode     mode
 	sortCursor         int
 	flash              flashState
 }
 
 type pendingDownloadState struct {
-	Queue         *app.QueueDecision
-	ResumeMode    mode
-	URL           string
-	Filename      string
-	Path          string
-	RemoteBytes   int64
-	ExistingBytes int64
+	app.PreparedDownload
+	Queue      *app.QueueDecision
+	Request    requestID
+	ResumeMode mode
+	TorrentID  string
 }
 
 type bootstrapMsg struct {
@@ -144,6 +144,11 @@ type bootstrapMsg struct {
 type authMsg struct {
 	session *models.AuthSession
 	err     error
+}
+
+type tokenInputResult struct {
+	generation uint64
+	msg        tea.Msg
 }
 
 type deviceStartMsg struct {
@@ -188,7 +193,8 @@ type selectFilesMsg struct {
 }
 
 type deleteMsg struct {
-	err error
+	downloadRef app.DownloadRef
+	err         error
 }
 
 type handoffMsg struct {
@@ -197,14 +203,16 @@ type handoffMsg struct {
 }
 
 type managedDownloadMsg struct {
-	ref    app.DownloadRef
-	result models.ManagedDownloadStart
-	err    error
+	torrentID string
+	ref       app.DownloadRef
+	result    models.ManagedDownloadStart
+	err       error
 }
 
 type resolvedDownloadMsg struct {
-	prepared app.PreparedDownload
-	err      error
+	torrentID string
+	prepared  app.PreparedDownload
+	err       error
 }
 
 type managedDownloadStatusMsg struct {
@@ -269,6 +277,22 @@ func (m Model) Init() tea.Cmd {
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	updated, cmd := m.update(msg)
+	next := updated.(Model)
+	if _, key := msg.(tea.KeyPressMsg); !key && m.mode == modeQuitConfirm && next.mode != modeQuitConfirm {
+		next.quitReturnMode, next.mode = next.mode, modeQuitConfirm
+	}
+	next.presentPendingOverwrite()
+	return next, cmd
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if result, ok := msg.(tokenInputResult); ok {
+		if m.mode != modeTokenInput || m.auth.Generation != result.generation {
+			return m, nil
+		}
+		msg = result.msg
+	}
 	if result, ok := msg.(featureResultMsg); ok {
 		state := m.feature(result.feature)
 		if !state.current(result.request) {
@@ -292,10 +316,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.detailRequest.invalidate()
 		m.setup.invalidate()
 		m.downloadPoll.invalidate()
+		m.pickerCheck.invalidate()
 		m.queuePoll.invalidate()
+		m.observationPaused = true
+		m.pendingDownload = nil
+		m.pendingAction = nil
+		m.helpVisible = false
+		m.resetInput()
 		m.session, m.deviceCode = nil, nil
 		m.loading, m.mode = false, modeAuthChoice
-		m.status, m.errText = "Choose an authentication method", err.Error()
+		m.status, m.errText = "Choose an authentication method", "Authentication required"
 		return m, nil
 	}
 	switch msg := msg.(type) {
@@ -303,13 +333,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := m.authModel.update(&m, msg)
 		return m, cmd
 	case tickMsg, torrentsMsg, detailMsg, browserReadDirMsg, addTorrentMsg,
-		importMsg, selectFilesMsg, bulkFileSelectionDetailsMsg, bulkFileSelectionResultMsg,
+		importMsg, selectFilesMsg, pickerLookupMsg, bulkFileSelectionDetailsMsg, bulkFileSelectionResultMsg,
 		deleteMsg, batchResultMsg:
 		return m.torrentsModel.update(&m, msg)
 	case bulkStartedMsg, bulkSnapshotMsg, bulkTickMsg, bulkDecisionMsg,
 		downloadTickMsg, managedDownloadMsg, resolvedDownloadMsg,
 		managedDownloadStatusMsg, downloadPathMsg, progress.FrameMsg, bulkDetailsMsg, handoffMsg:
 		return m.downloadsModel.update(&m, msg)
+	case browserEditInputMsg:
+		if m.mode == modeFileBrowser && m.browser.EditingPath && msg.session == m.browser.editSession {
+			cmd := m.browser.updatePathInput(msg.msg)
+			return m, cmd
+		}
+		return m, nil
 	case operationErrorMsg:
 		m.loading = false
 		m.errText = msg.err.Error()
@@ -321,7 +357,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case flashTimeoutMsg:
-		m.clearFlash()
+		if msg == m.flash.id {
+			m.clearFlash()
+		}
 		return m, nil
 
 	case tea.KeyPressMsg:
@@ -345,6 +383,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.input, cmd = m.input.Update(msg)
 	} else if m.mode == modeSearch {
 		m.searchInput, cmd = m.searchInput.Update(msg)
+	} else if m.mode == modeFileBrowser && m.browser.EditingPath {
+		cmd = m.browser.updatePathInput(msg)
 	}
 	return m, cmd
 }
@@ -365,6 +405,8 @@ func (m Model) authenticationRequired(msg tea.Msg) error {
 	case addTorrentMsg:
 		err = msg.err
 	case selectFilesMsg:
+		err = msg.err
+	case pickerLookupMsg:
 		err = msg.err
 	case deleteMsg:
 		err = msg.err
@@ -422,7 +464,7 @@ func (m Model) authenticationRequired(msg tea.Msg) error {
 }
 
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	debug.Log("handleKey: key=%q mode=%s", msg.String(), m.mode)
+	debug.Log("handleKey: mode=%s", m.mode)
 	if msg.String() == "ctrl+c" {
 		m.runtime.Stop()
 		return m, tea.Quit
@@ -443,13 +485,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "1", "t":
 			m.auth.invalidate()
 			m.retryBootstrap = false
-			m.mode = modeTokenInput
-			m.inputAction = inputToken
-			m.inputPrompt = "Enter Real-Debrid private token"
-			m.input.Reset()
-			m.input.Placeholder = "Private API token"
-			m.errText = ""
-			return m, m.input.Focus()
+			return m.openInput(modeTokenInput, inputToken, "Enter Real-Debrid private token", "Private API token")
 		case "2", "d":
 			m.retryBootstrap = false
 			m.loading = true
@@ -472,8 +508,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.loading = false
 			}
 			m.mode = fallbackModeForInput(m.inputAction)
-			m.input.Blur()
-			m.input.Reset()
+			m.resetInput()
 			return m, nil
 		case "enter":
 			value := strings.TrimSpace(m.input.Value())
@@ -494,6 +529,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
+		if m.mode == modeTokenInput && cmd != nil {
+			// Clipboard reads can finish after this field is replaced by a
+			// plaintext URL field. Only the original token entry may receive them.
+			read, generation := cmd, m.auth.Generation
+			cmd = func() tea.Msg { return tokenInputResult{generation, read()} }
+		}
 		return m, cmd
 
 	case modeDeviceAuth:
@@ -529,12 +570,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	case modeFileBrowser:
 		m.errText = ""
-		debug.Log("handler: fileBrowser key=%q cursor=%d entries=%d selected=%d visual=%v editing=%v",
-			msg.String(), m.browser.Cursor, len(m.browser.Entries), len(m.browser.Selected), m.browser.VisualMode, m.browser.EditingPath)
+		debug.Log("handler: fileBrowser cursor=%d entries=%d selected=%d visual=%v editing=%v",
+			m.browser.Cursor, len(m.browser.Entries), len(m.browser.Selected), m.browser.VisualMode, m.browser.EditingPath)
 		if m.browser.EditingPath {
-			var cmd tea.Cmd
-			m.browser.pathInput, cmd = m.browser.pathInput.Update(msg)
-			m.browser.updateCompletions()
+			cmd := m.browser.updatePathInput(msg)
 			return m, cmd
 		}
 	}
@@ -564,7 +603,7 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 	case actionOpenActivity:
 		return m.openActivity()
 	case actionQuit:
-		if m.hasActiveWork() {
+		if m.setup.InFlight || m.hasActiveWork() {
 			m.quitReturnMode = m.mode
 			m.mode = modeQuitConfirm
 			return m, nil
@@ -635,21 +674,9 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 			return m, cmd
 		}
 	case actionOpenMagnetInput:
-		m.mode = modeMagnetInput
-		m.inputAction = inputMagnet
-		m.inputPrompt = "Paste a magnet link"
-		m.input.Reset()
-		m.input.Placeholder = "magnet:?xt=urn:btih:..."
-		m.errText = ""
-		return m, m.input.Focus()
+		return m.openInput(modeMagnetInput, inputMagnet, "Paste a magnet link", "magnet:?xt=urn:btih:...")
 	case actionOpenURLInput:
-		m.mode = modeURLInput
-		m.inputAction = inputURL
-		m.inputPrompt = "Paste a .torrent URL"
-		m.input.Reset()
-		m.input.Placeholder = "https://example.com/file.torrent"
-		m.errText = ""
-		return m, m.input.Focus()
+		return m.openInput(modeURLInput, inputURL, "Paste a .torrent URL", "https://example.com/file.torrent")
 	case actionOpenImport:
 		m.browser = newFileBrowser(".")
 		if m.mode == modeDetail {
@@ -660,7 +687,8 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 		m.mode = modeFileBrowser
 		m.errText = ""
 		debug.Log("handler: entering file browser, dir=%s", m.browser.CurrentDir)
-		return m, m.browser.readDirCmd()
+		cmd := m.browser.readDirCmd()
+		return m, cmd
 	case actionOpenSelectFiles:
 		return m.handleSelectFilesAction()
 	case actionCopyURL:
@@ -720,23 +748,20 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 		m.mode = modeMain
 		return m, nil
 	case actionBack:
-		if (m.mode == modeDownload || m.mode == modeBulkDownload) && m.activityReturnMode != "" {
-			m.mode = m.activityReturnMode
-			m.activityReturnMode = ""
-			return m, nil
-		}
 		switch m.mode {
 		case modeDetail:
 			m.detailRequest.invalidate()
 			m.mode = modeMain
-		case modeDownload:
-			m.mode = m.returnMode
-			if m.download != nil && !m.download.IsTerminal() {
-				m.status = "Download continues in background"
+		case modeDownload, modeBulkDownload:
+			leaving := m.mode
+			m.mode, m.transferReturnMode = m.transferReturnMode, ""
+			if m.mode == "" {
+				m.mode = modeMain
 			}
-		case modeBulkDownload:
-			m.mode = modeMain
-			if m.bulk != nil && !m.bulk.isFinished() {
+			// Do not use returnMode: a modal on top of a transfer can replace it.
+			if leaving == modeDownload && (m.standaloneStarting() || (m.download != nil && !m.download.IsTerminal())) {
+				m.status = "Download continues in background"
+			} else if leaving == modeBulkDownload && m.bulk != nil && !m.bulk.isFinished() {
 				m.status = "Bulk download continues in background"
 			}
 		case modeFileBrowser:
@@ -744,13 +769,14 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 		}
 		return m, nil
 	case actionBrowserOpenOrToggle:
-		return m, m.browser.openCurrent()
+		cmd := m.browser.openCurrent()
+		return m, cmd
 	case actionBrowserToggle:
 		m.browser.toggleCurrent()
 		return m, nil
 	case actionBrowserEditPath:
-		m.browser.startEditing()
-		return m, nil
+		cmd := m.browser.startEditing()
+		return m, cmd
 	case actionBrowserToggleVisual:
 		m.browser.toggleVisual()
 		return m, nil
@@ -762,9 +788,11 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 		return m, nil
 	case actionBrowserToggleHidden:
 		m.browser.ShowHidden = !m.browser.ShowHidden
-		return m, m.browser.readDirCmd()
+		cmd := m.browser.readDirCmd()
+		return m, cmd
 	case actionBrowserUpDir:
-		return m, m.browser.goUp()
+		cmd := m.browser.goUp()
+		return m, cmd
 	case actionBrowserPageUp:
 		m.browser.pageUp(m.height / 2)
 		return m, nil
@@ -799,49 +827,18 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 		}
 		return m, cmd
 	case actionBrowserEditComplete:
-		m.browser.tabComplete()
-		return m, nil
+		cmd := m.browser.tabComplete()
+		return m, cmd
 	case actionBrowserEditCancel:
 		m.browser.stopEditing()
-		return m, m.browser.readDirCmd()
+		cmd := m.browser.showEditedDirectory(false)
+		return m, cmd
 	case actionPopupCancel:
 		return m.handlePopupCancel()
 	case actionPopupConfirm:
 		return m.handlePopupConfirm()
-	case actionToggleSelection:
-		if m.mode == modeSelectFiles {
-			m.selector.toggleCurrent()
-		} else if m.mode == modeBulkSelectFiles && m.bulkSelect != nil {
-			m.bulkSelect.toggleCurrentFile()
-		} else if m.mode == modeBulkFiles && m.bulk != nil {
-			m.bulk.toggleCurrentFile()
-		} else if m.mode == modeBulkCleanup && m.bulk != nil {
-			m.bulk.toggleCleanupSelection()
-		}
-		return m, nil
-	case actionSelectAll:
-		if m.mode == modeSelectFiles {
-			for _, file := range m.selector.Files {
-				m.selector.Selected[file.ID] = true
-			}
-		} else if m.mode == modeBulkSelectFiles && m.bulkSelect != nil {
-			m.bulkSelect.selectAllCurrentFiles()
-		} else if m.mode == modeBulkFiles && m.bulk != nil {
-			m.bulk.selectAllCurrentFiles()
-		} else if m.mode == modeBulkCleanup && m.bulk != nil {
-			m.bulk.selectAllCleanup()
-		}
-		return m, nil
-	case actionClearSelection:
-		if m.mode == modeSelectFiles {
-			m.selector.Selected = map[int]bool{}
-		} else if m.mode == modeBulkSelectFiles && m.bulkSelect != nil {
-			m.bulkSelect.clearCurrentFiles()
-		} else if m.mode == modeBulkFiles && m.bulk != nil {
-			m.bulk.clearCurrentFiles()
-		} else if m.mode == modeBulkCleanup && m.bulk != nil {
-			m.bulk.clearCleanup()
-		}
+	case actionToggleSelection, actionSelectAll, actionClearSelection:
+		m.applySelectionAction(action)
 		return m, nil
 	case actionOpenFile:
 		if m.canOpenManagedDownloadFile() {
@@ -927,6 +924,7 @@ func (m Model) handleSelectFilesAction() (tea.Model, tea.Cmd) {
 		}
 		m.returnMode = modeMain
 		m.selector = newSelectFilesState(*m.detail)
+		m.pickerUnavailable = false
 		m.mode = modeSelectFiles
 		return m, nil
 	case modeDetail:
@@ -936,6 +934,7 @@ func (m Model) handleSelectFilesAction() (tea.Model, tea.Cmd) {
 		}
 		m.returnMode = modeDetail
 		m.selector = newSelectFilesState(*m.detail)
+		m.pickerUnavailable = false
 		m.mode = modeSelectFiles
 		return m, nil
 	}
@@ -968,8 +967,12 @@ func (m Model) handleCopyAction() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleDownloadAction() (tea.Model, tea.Cmd) {
-	if m.bulk != nil && m.bulk.QueueID != 0 && !m.bulk.isFinished() {
-		m.mode = modeBulkDownload
+	if m.bulk.ownsAdmission() {
+		m.showDownloadScreen(modeBulkDownload)
+		return m, nil
+	}
+	if m.admission.InFlight {
+		m.status = "Starting download"
 		return m, nil
 	}
 	if m.mode == modeMain {
@@ -1002,6 +1005,7 @@ func (m Model) handleDownloadAction() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleDeleteAction() (tea.Model, tea.Cmd) {
+	m.deleteDownloadRef = app.DownloadRef{}
 	switch m.mode {
 	case modeMain:
 		if m.hasBatchSelection() {
@@ -1032,6 +1036,7 @@ func (m Model) handleDeleteAction() (tea.Model, tea.Cmd) {
 		}
 		m.returnMode = modeDownload
 		m.mode = modeDelete
+		m.deleteDownloadRef = m.downloadRef
 		m.deleteIDs = []string{m.downloadTorrentID}
 		return m, nil
 	case modeBulkDownload:
@@ -1048,7 +1053,15 @@ func (m Model) handleDeleteAction() (tea.Model, tea.Cmd) {
 
 func (m Model) handlePopupCancel() (tea.Model, tea.Cmd) {
 	switch m.mode {
-	case modeSelectFiles, modeChooseTarget:
+	case modeSelectFiles:
+		if m.pickerCheck.InFlight {
+			m.pickerCheck.invalidate()
+			m.loading = false
+		}
+		m.mode = m.returnMode
+		return m, nil
+	case modeChooseTarget:
+		m.pickerCheck.invalidate()
 		m.setup.invalidate()
 		m.loading = false
 		m.mode = m.returnMode
@@ -1082,8 +1095,13 @@ func (m Model) handlePopupCancel() (tea.Model, tea.Cmd) {
 			m.mode = pending.ResumeMode
 			return m.decideBulkOverwrite(*pending.Queue, false)
 		}
-		m.setup.invalidate()
+		if pending != nil && m.setup.current(pending.Request) {
+			m.setup.invalidate()
+		}
 		m.mode = m.returnMode
+		if pending != nil && pending.ResumeMode != "" {
+			m.mode = pending.ResumeMode
+		}
 		m.status = "Download cancelled"
 		m.errText = ""
 		return m, nil
@@ -1099,30 +1117,8 @@ func (m Model) handlePopupCancel() (tea.Model, tea.Cmd) {
 
 func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
 	switch m.mode {
-	case modeSelectFiles:
-		ids := m.selector.selectedIDs()
-		if len(ids) == 0 {
-			m.errText = "Select at least one file"
-			return m, nil
-		}
-		m.loading = true
-		return m, selectFilesCmd(m.runtime.Context(), m.runtime, m.torrentService, m.detail.ID, ids)
-	case modeChooseTarget:
-		if len(m.targets.Items) == 0 {
-			return m, nil
-		}
-		if m.targets.Action == handoffDownload && m.detail != nil {
-			m.downloadTorrentID = m.detail.ID
-		}
-		m.loading = true
-		if m.targets.Action == handoffDownload {
-			cmd := m.resolveDownload(m.targets.Items[m.targets.Cursor])
-			return m, cmd
-		}
-		cmd := m.beginFeature(setupFeature, func(ctx context.Context) tea.Cmd {
-			return handoffCmd(ctx, m.runtime, m.batches, m.targets.Items[m.targets.Cursor])
-		})
-		return m, cmd
+	case modeSelectFiles, modeChooseTarget:
+		return m.confirmPicker()
 	case modeBulkOrder:
 		if m.bulk == nil || len(m.bulk.Plans) == 0 {
 			return m, nil
@@ -1173,6 +1169,7 @@ func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.returnMode = modeBulkDownload
+		m.transferReturnMode = modeMain
 		m.mode = modeBulkDownload
 		m.clearBatchSelection()
 		m.batchMode = false
@@ -1192,6 +1189,13 @@ func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
 		m.loading = true
 		return m, batchOpCmd(m.runtime.Context(), m.runtime, m.batches, batchOpBulkCleanup, ids, m.torrents)
 	case modeDelete:
+		if m.deleteDownloadRef != (app.DownloadRef{}) && (m.deleteDownloadRef != m.downloadRef || !m.canDeleteManagedDownloadTorrent() ||
+			len(m.deleteIDs) != 1 || m.deleteIDs[0] != m.downloadTorrentID) {
+			m.deleteIDs = nil
+			m.mode = modeDownload
+			m.errText = "Download source has changed"
+			return m, nil
+		}
 		if len(m.deleteIDs) > 1 {
 			m.loading = true
 			ids := make([]string, len(m.deleteIDs))
@@ -1203,7 +1207,7 @@ func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.loading = true
-		return m, deleteCmd(m.runtime.Context(), m.runtime, m.torrentService, m.deleteIDs[0])
+		return m, deleteCmd(m.runtime.Context(), m.runtime, m.torrentService, m.deleteIDs[0], m.deleteDownloadRef)
 	case modeOverwrite:
 		if m.pendingDownload == nil {
 			m.mode = m.returnMode
@@ -1215,7 +1219,13 @@ func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
 			m.mode = pending.ResumeMode
 			return m.decideBulkOverwrite(*pending.Queue, true)
 		}
-		return m.startPendingDownload(m.pendingDownload.URL, m.pendingDownload.Filename)
+		pending := m.pendingDownload
+		m.mode = pending.ResumeMode
+		if !m.setup.current(pending.Request) {
+			m.pendingDownload = nil
+			return m, nil
+		}
+		return m.startPreparedDownload(pending.TorrentID, pending.PreparedDownload, true)
 	case modeShowURL:
 		m.mode = m.returnMode
 		return m, nil
@@ -1240,25 +1250,23 @@ func (m *Model) beginHandoff(action handoffAction) (tea.Model, tea.Cmd) {
 	m.setup.invalidate()
 	if len(targets) == 1 {
 		if action == handoffDownload {
-			if m.detail != nil {
-				m.downloadTorrentID = m.detail.ID
-			}
 			m.loading = true
-			cmd := m.resolveDownload(targets[0])
+			cmd := m.resolveDownload(m.detail.ID, targets[0])
 			return *m, cmd
 		}
 		m.loading = true
 		cmd := m.beginFeature(setupFeature, func(ctx context.Context) tea.Cmd { return handoffCmd(ctx, m.runtime, m.batches, targets[0]) })
 		return *m, cmd
 	}
-	m.targets = targetPickerState{Items: targets, Action: action}
+	m.targets = targetPickerState{TorrentID: m.detail.ID, Items: targets, Action: action}
+	m.pickerUnavailable = false
 	m.mode = modeChooseTarget
 	return *m, nil
 }
 
 func (m Model) beginBulkDownloadSetup() (tea.Model, tea.Cmd) {
-	if m.bulk != nil && (m.bulk.QueueID != 0 && !m.bulk.isFinished() || m.bulk.Starting) {
-		m.mode = modeBulkDownload
+	if m.bulk.ownsAdmission() {
+		m.showDownloadScreen(modeBulkDownload)
 		return m, nil
 	}
 	selected := make([]models.Torrent, 0, len(m.batchSelected))
@@ -1339,6 +1347,48 @@ func (m Model) selectedTorrentID() string {
 	return vis[m.selectedIdx].ID
 }
 
+const pickerSourceUnavailable = "Source torrent is no longer available"
+
+func (m Model) pickerSourceID() string {
+	switch m.modeBelowQuit() {
+	case modeSelectFiles:
+		return m.selector.TorrentID
+	case modeChooseTarget:
+		return m.targets.TorrentID
+	default:
+		return ""
+	}
+}
+
+func (m Model) missingPickerSource() bool {
+	return (m.mode == modeSelectFiles || m.mode == modeChooseTarget) &&
+		(m.pickerUnavailable || m.pickerSourceID() == "")
+}
+
+func (m *Model) validatePickerSource() {
+	id := m.pickerSourceID()
+	if id == "" || m.pickerUnavailable || !m.listSnapshotKnown || len(m.torrents) >= app.TorrentSnapshotLimit {
+		return
+	}
+	if _, found := torrentIndexForID(m.torrents, id); !found {
+		m.markPickerSourceGone()
+	}
+}
+
+func (m *Model) markPickerSourceGone() {
+	// Preserve the original ID and a terminal observation: a later list
+	// or selection change cannot revive controls backed by the old detail.
+	m.pickerUnavailable = true
+	if m.pickerCheck.InFlight {
+		m.pickerCheck.invalidate()
+		m.loading = false
+	}
+	if m.modeBelowQuit() == modeChooseTarget && m.setup.InFlight {
+		m.setup.invalidate()
+		m.loading = false
+	}
+}
+
 func (m *Model) hasBatchSelection() bool {
 	return len(m.batchSelected) > 0
 }
@@ -1399,24 +1449,30 @@ func (m Model) needsTextInputUpdate() bool {
 	return m.mode == modeTokenInput || m.mode == modeMagnetInput || m.mode == modeURLInput
 }
 
+func (m *Model) resetInput() {
+	m.input.Blur()
+	m.input.Reset()
+	m.input.EchoMode = textinput.EchoNormal
+}
+
+func (m Model) openInput(screen mode, action inputAction, prompt, placeholder string) (tea.Model, tea.Cmd) {
+	m.resetInput()
+	m.mode, m.inputAction, m.inputPrompt = screen, action, prompt
+	m.input.Placeholder = placeholder
+	if action == inputToken {
+		m.input.EchoMode = textinput.EchoPassword
+	}
+	m.errText = ""
+	cmd := m.input.Focus()
+	return m, cmd
+}
+
 func newSelectFilesState(info models.TorrentInfo) selectFilesState {
 	selected := map[int]bool{}
 	for _, id := range app.DefaultFileSelection(info) {
 		selected[id] = true
 	}
-	return selectFilesState{Files: info.Files, Selected: selected}
-}
-
-func (s *selectFilesState) toggleCurrent() {
-	if s.Cursor < 0 || s.Cursor >= len(s.Files) {
-		return
-	}
-	id := s.Files[s.Cursor].ID
-	if s.Selected[id] {
-		delete(s.Selected, id)
-		return
-	}
-	s.Selected[id] = true
+	return selectFilesState{TorrentID: info.ID, Files: info.Files, Selected: selected}
 }
 
 func (s selectFilesState) selectedIDs() []int {

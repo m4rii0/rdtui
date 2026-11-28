@@ -2,13 +2,16 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/m4rii0/rdtui/internal/app"
+	"github.com/m4rii0/rdtui/internal/realdebrid"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
@@ -29,10 +32,15 @@ type BatchService interface {
 }
 
 type torrentsModel struct {
-	torrentService   TorrentService
-	batches          BatchService
-	list             asyncRequest
-	detailRequest    asyncRequest
+	torrentService TorrentService
+	batches        BatchService
+	list           asyncRequest
+	detailRequest  asyncRequest
+
+	pickerCheck       asyncRequest
+	pickerUnavailable bool
+	listSnapshotKnown bool
+
 	torrents         []models.Torrent
 	filteredTorrents []models.Torrent
 	selectedIdx      int
@@ -50,6 +58,11 @@ type torrentsModel struct {
 	bulkSelect       *bulkFileSelectionState
 	deleteIDs        []string
 	pendingAction    *pendingShortcutAction
+}
+
+type pickerLookupMsg struct {
+	id, observedID string
+	err            error
 }
 
 func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -70,6 +83,7 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 			return *m, m.nextListPoll()
 		}
 		selectedID := m.selectedTorrentID()
+		t.listSnapshotKnown = true
 		t.torrents = slices.Clone(msg.torrents)
 		sortTorrents(t.torrents, t.sortColumn, t.sortAscending)
 		if t.filterApplied || m.mode == modeSearch {
@@ -87,6 +101,7 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.selectedIdx = selectedIndexForID(vis, selectedID)
 		}
 		m.errText = ""
+		m.validatePickerSource()
 		if len(t.torrents) == 0 {
 			t.detailRequest.invalidate()
 			t.detail = nil
@@ -112,6 +127,24 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case browserReadDirMsg:
 		t.browser.handleReadDir(msg)
+	case pickerLookupMsg:
+		if msg.id != m.pickerSourceID() || t.pickerUnavailable {
+			return *m, nil
+		}
+		m.loading = false
+		if apiErr, ok := errors.AsType[*realdebrid.APIError](msg.err); ok && apiErr.StatusCode == http.StatusNotFound {
+			m.markPickerSourceGone()
+			return *m, nil
+		}
+		if msg.err != nil {
+			m.errText = "Could not verify source torrent: " + msg.err.Error()
+			return *m, nil
+		}
+		if msg.observedID != msg.id {
+			m.errText = "Could not verify source torrent: provider returned a different ID"
+			return *m, nil
+		}
+		return m.submitPicker()
 	case addTorrentMsg:
 		m.loading = false
 		if msg.err != nil {
@@ -128,9 +161,11 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loading = false
 		m.mode = modeMain
 		success, failed, canceled := 0, 0, 0
-		var failedNames []string
+		var failures []string
+		var unknown bool
 		focusID := ""
 		for _, result := range msg.result.Items {
+			unknown = unknown || result.RemoteOutcomeUnknown
 			switch result.Kind {
 			case app.OutcomeSuccess:
 				success++
@@ -141,30 +176,38 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 				canceled++
 			default:
 				failed++
-				failedNames = append(failedNames, filepathBase(result.Source))
+				name := filepathBase(result.Source)
+				if result.Err != nil {
+					name += ": " + result.Err.Error()
+				}
+				failures = append(failures, name)
 			}
 		}
 		if focusID != "" {
 			t.pendingFocusID = focusID
 		}
-		if failed == 0 {
-			m.status = fmt.Sprintf("Imported %d torrent file(s)", success)
-			m.errText = ""
-		} else {
-			m.status = fmt.Sprintf("Imported %d torrent file(s), %d failed", success, failed)
-			m.errText = "Failed: " + strings.Join(failedNames, ", ")
+		m.errText = ""
+		m.status = fmt.Sprintf("Imported %d torrent file(s)", success)
+		if failed > 0 {
+			m.status += fmt.Sprintf(", %d failed", failed)
 		}
 		if canceled > 0 {
 			m.status += fmt.Sprintf(", %d canceled", canceled)
-			m.errText = strings.TrimSpace(m.errText + "\n" + fmt.Sprint(msg.result.Err))
-			for _, item := range msg.result.Items {
-				if item.RemoteOutcomeUnknown {
-					m.errText += "\nRemote outcome unknown; not replayed"
-					break
-				}
+			if msg.result.Err != nil {
+				failures = append(failures, msg.result.Err.Error())
 			}
 		}
 		cmd := m.refresh()
+		feedback := strings.Join(failures, ", ")
+		if unknown {
+			if feedback != "" {
+				feedback = " · " + feedback
+			}
+			feedback = "Remote outcome unknown; not replayed" + feedback
+		}
+		if feedback != "" {
+			cmd = tea.Batch(cmd, m.setFlash(flashWarn, feedback))
+		}
 		return *m, cmd
 	case selectFilesMsg:
 		m.loading = false
@@ -215,7 +258,7 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.errText = msg.err.Error()
 			return *m, nil
 		}
-		if m.returnMode == modeDownload {
+		if msg.downloadRef != (app.DownloadRef{}) && msg.downloadRef == m.downloadRef {
 			m.downloadTorrentID = ""
 		}
 		m.mode = modeMain
@@ -227,6 +270,57 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		return t.updateBatch(m, msg)
 	}
 	return *m, nil
+}
+
+func (m Model) confirmPicker() (tea.Model, tea.Cmd) {
+	m.validatePickerSource()
+	if m.missingPickerSource() || m.pickerCheck.InFlight {
+		return m, nil
+	}
+	if m.mode == modeSelectFiles && len(m.selector.Selected) == 0 {
+		m.errText = "Select at least one file"
+		return m, nil
+	}
+	if m.mode == modeChooseTarget && (len(m.targets.Items) == 0 || m.setup.InFlight) {
+		return m, nil
+	}
+	id := m.pickerSourceID()
+	if _, exists := torrentIndexForID(m.torrents, id); exists {
+		return m.submitPicker()
+	}
+
+	// A full list is only a bounded window. Verify the captured ID, not
+	// the row currently highlighted by the refreshed list.
+	m.loading, m.errText = true, ""
+	cmd := m.beginFeature(pickerFeature, func(ctx context.Context) tea.Cmd {
+		return operationCmd(ctx, m.runtime, func(ctx context.Context) tea.Msg {
+			info, err := m.torrentService.TorrentInfo(ctx, id)
+			return pickerLookupMsg{id: id, observedID: info.ID, err: err}
+		})
+	})
+	return m, cmd
+}
+
+func (m Model) submitPicker() (tea.Model, tea.Cmd) {
+	m.loading, m.errText = true, ""
+	if m.modeBelowQuit() == modeSelectFiles {
+		ids := m.selector.selectedIDs()
+		if len(ids) == 0 {
+			m.loading = false
+			m.errText = "Select at least one file"
+			return m, nil
+		}
+		return m, selectFilesCmd(m.runtime.Context(), m.runtime, m.torrentService, m.selector.TorrentID, ids)
+	}
+	target := m.targets.Items[m.targets.Cursor]
+	if m.targets.Action == handoffDownload {
+		cmd := m.resolveDownload(m.targets.TorrentID, target)
+		return m, cmd
+	}
+	cmd := m.beginFeature(setupFeature, func(ctx context.Context) tea.Cmd {
+		return handoffCmd(ctx, m.runtime, m.batches, target)
+	})
+	return m, cmd
 }
 
 func (t *torrentsModel) updateBatch(m *Model, msg batchResultMsg) (tea.Model, tea.Cmd) {
@@ -322,9 +416,9 @@ func selectFilesCmd(ctx context.Context, runtime *app.Runtime, service TorrentSe
 	})
 }
 
-func deleteCmd(ctx context.Context, runtime *app.Runtime, service TorrentService, torrentID string) tea.Cmd {
+func deleteCmd(ctx context.Context, runtime *app.Runtime, service TorrentService, torrentID string, ref app.DownloadRef) tea.Cmd {
 	return operationCmd(ctx, runtime, func(ctx context.Context) tea.Msg {
-		return deleteMsg{err: service.DeleteTorrent(ctx, torrentID)}
+		return deleteMsg{downloadRef: ref, err: service.DeleteTorrent(ctx, torrentID)}
 	})
 }
 

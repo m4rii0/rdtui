@@ -30,9 +30,9 @@ func (f batchAPIStub) AddTorrentPath(ctx context.Context, path string) (models.A
 
 type batchDesktopStub struct{ copy func(string) (bool, error) }
 
-func (f batchDesktopStub) CopyURL(url string) (bool, error) { return f.copy(url) }
-func (batchDesktopStub) OpenFile(string) error              { return nil }
-func (batchDesktopStub) RevealInDirectory(string) error     { return nil }
+func (f batchDesktopStub) CopyURL(_ context.Context, url string) (bool, error) { return f.copy(url) }
+func (batchDesktopStub) OpenFile(string) error                                 { return nil }
+func (batchDesktopStub) RevealInDirectory(string) error                        { return nil }
 
 func noBatchWait(context.Context, time.Duration) error { return nil }
 
@@ -245,6 +245,29 @@ func TestCanceledMutationOutcomeUnknown(t *testing.T) {
 	result := svc.Delete(ctx, []string{"a", "b"})
 	if len(result.Items) != 2 || result.Items[0].Kind != OutcomeCanceled || !result.Items[0].RemoteOutcomeUnknown || result.Items[1].RemoteOutcomeUnknown || !errors.Is(result.Err, context.Canceled) {
 		t.Fatal(result)
+	}
+}
+
+func TestRequestDeadlineOnlyFailsTheAttemptedMutation(t *testing.T) {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			var calls []string
+			api := batchAPIStub{delete: func(_ context.Context, id string) error {
+				calls = append(calls, id)
+				if id == "first" {
+					return errors.Join(errors.New("delete request interrupted"), cause)
+				}
+				return nil
+			}}
+			svc := NewBatchService(api, nil, noBatchWait)
+			result := svc.Delete(t.Context(), []string{"first", "next"})
+			first := result.Items[0]
+			if result.Err != nil || !reflect.DeepEqual(calls, []string{"first", "next"}) ||
+				first.Kind != OutcomeFailed || !errors.Is(first.Err, cause) || !first.RemoteOutcomeUnknown ||
+				result.Items[1].Kind != OutcomeSuccess {
+				t.Fatal(calls, result)
+			}
+		})
 	}
 }
 

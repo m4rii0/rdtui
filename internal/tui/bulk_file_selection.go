@@ -147,37 +147,6 @@ func (b *bulkFileSelectionState) moveFileCursor(delta int) {
 	b.FileCursor = clampIndex(b.FileCursor+delta, len(plan.Files))
 }
 
-func (b *bulkFileSelectionState) toggleCurrentFile() {
-	plan := b.currentPlan()
-	if plan == nil || b.FileCursor < 0 || b.FileCursor >= len(plan.Files) {
-		return
-	}
-	id := plan.Files[b.FileCursor].ID
-	if plan.Selected[id] {
-		delete(plan.Selected, id)
-		return
-	}
-	plan.Selected[id] = true
-}
-
-func (b *bulkFileSelectionState) selectAllCurrentFiles() {
-	plan := b.currentPlan()
-	if plan == nil {
-		return
-	}
-	for _, file := range plan.Files {
-		plan.Selected[file.ID] = true
-	}
-}
-
-func (b *bulkFileSelectionState) clearCurrentFiles() {
-	plan := b.currentPlan()
-	if plan == nil {
-		return
-	}
-	plan.Selected = map[int]bool{}
-}
-
 func (b *bulkFileSelectionState) selectedCurrentFileCount() int {
 	plan := b.currentPlan()
 	if plan == nil {
@@ -330,7 +299,7 @@ func renderBulkFileSelectionPopup(m Model) string {
 		lines = append(lines, warnStyle.Render(fmt.Sprintf("  %d ineligible marked torrent(s) will be skipped.", skipped)), "")
 	}
 	visibleH := max(1, popupW/3-9)
-	start, end := fileListWindow(len(plan.Files), m.bulkSelect.FileCursor, visibleH)
+	start, end := listWindow(len(plan.Files), m.bulkSelect.FileCursor, visibleH)
 	for idx := start; idx < end; idx++ {
 		file := plan.Files[idx]
 		cursor := "  "

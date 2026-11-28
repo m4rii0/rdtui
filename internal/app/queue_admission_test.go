@@ -26,7 +26,7 @@ func TestAcquireQueueRefreshesStandaloneStatus(t *testing.T) {
 				},
 			}
 			c := serviceWithBackend(t, backend)
-			started, err := c.Start(t.Context(), "https://example.com/single", "single")
+			started, err := c.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/single", Filename: "single"}, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -65,7 +65,7 @@ func TestAcquireQueueRetainsTransferAfterObservationFailure(t *testing.T) {
 		},
 	}
 	c := serviceWithBackend(t, backend)
-	started, err := c.Start(t.Context(), "https://example.com/single", "single")
+	started, err := c.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/single", Filename: "single"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

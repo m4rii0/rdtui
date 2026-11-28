@@ -9,53 +9,46 @@ import (
 	"charm.land/bubbles/v2/progress"
 	tea "charm.land/bubbletea/v2"
 	"github.com/m4rii0/rdtui/internal/app"
+	"github.com/m4rii0/rdtui/internal/download"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
 type DownloadService interface {
-	Start(context.Context, string, string) (app.DownloadStart, error)
+	StartPrepared(context.Context, app.PreparedDownload, bool) (app.DownloadStart, error)
 	Status(context.Context, app.DownloadRef) (app.DownloadSnapshot, error)
 	Current() (app.DownloadSnapshot, bool)
 }
 
 type DesktopService interface {
-	CopyURL(string) (bool, error)
 	OpenFile(string) error
 	RevealInDirectory(string) error
 }
 
 type downloadsModel struct {
-	downloads         DownloadService
-	desktop           DesktopService
-	prepareDownload   func(context.Context, models.DownloadTarget) (app.PreparedDownload, error)
-	bulkQueue         BulkQueueService
-	queuePoll         asyncRequest
-	downloadPoll      asyncRequest
-	downloadRef       app.DownloadRef
-	queueGeneration   uint64
-	progress          progress.Model
-	targets           targetPickerState
-	pendingDownload   *pendingDownloadState
-	showURL           string
-	download          *models.ManagedDownload
-	downloadTorrentID string
-	observationFailed bool
-	bulk              *bulkDownloadState
+	downloads          DownloadService
+	desktop            DesktopService
+	prepareDownload    func(context.Context, models.DownloadTarget) (app.PreparedDownload, error)
+	bulkQueue          BulkQueueService
+	queuePoll          asyncRequest
+	downloadPoll       asyncRequest
+	admission          asyncRequest
+	admissionErr       error
+	downloadRef        app.DownloadRef
+	downloadBackendErr error
+	deleteDownloadRef  app.DownloadRef
+	queueGeneration    uint64
+	progress           progress.Model
+	targets            targetPickerState
+	pendingDownload    *pendingDownloadState
+	showURL            string
+	download           *models.ManagedDownload
+	downloadTorrentID  string
+	observationFailed  bool
+	observationPaused  bool
+	bulk               *bulkDownloadState
 }
 
 func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
-	// Preparation and start results update the screen beneath quit, never its
-	// input owner. Canceling quit reveals any pending overwrite separately.
-	if m.mode == modeQuitConfirm {
-		switch msg.(type) {
-		case resolvedDownloadMsg, managedDownloadMsg:
-			m.mode = m.quitReturnMode
-			updated, cmd := d.update(m, msg)
-			result := updated.(Model)
-			result.quitReturnMode, result.mode = result.mode, modeQuitConfirm
-			return result, cmd
-		}
-	}
 	switch msg := msg.(type) {
 	case bulkDetailsMsg:
 		m.loading = false
@@ -122,20 +115,32 @@ func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := m.pollDownload()
 		return *m, cmd
 	case managedDownloadMsg:
-		d.observationFailed = false
-		d.downloadPoll.invalidate()
-		d.downloadRef = msg.ref
-		m.loading = false
+		if !d.observationPaused {
+			m.loading = false
+		}
 		if msg.err != nil {
+			if d.observationPaused {
+				// Authentication owns feedback until the replacement session is ready.
+				d.admissionErr = msg.err
+				return *m, nil
+			}
 			if errors.Is(msg.err, app.ErrQueueActive) && d.bulk != nil {
-				m.mode = modeBulkDownload
+				m.showDownloadScreen(modeBulkDownload)
 				return *m, nil
 			}
 			m.errText = msg.err.Error()
 			return *m, nil
 		}
-		d.download = new(msg.result.Download)
-		m.mode = modeDownload
+		d.observationFailed = false
+		d.downloadPoll.invalidate()
+		d.showTransfer(msg.ref, msg.result.Download)
+		if !msg.result.Reused {
+			d.downloadTorrentID = msg.torrentID
+		}
+		if d.observationPaused {
+			return *m, nil
+		}
+		m.showDownloadScreen(modeDownload)
 		m.errText = ""
 		if msg.result.Reused {
 			m.status = "Reopened active download: " + d.download.Filename
@@ -149,19 +154,24 @@ func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		return *m, cmd
 	case resolvedDownloadMsg:
 		m.loading = false
+		if m.bulk.ownsAdmission() || m.admission.InFlight || m.pendingDownload != nil {
+			return *m, nil
+		}
 		if msg.err != nil {
 			m.errText = msg.err.Error()
 			return *m, nil
 		}
 		p := msg.prepared
+		if m.mode == modeChooseTarget {
+			m.mode = m.returnMode
+		}
 		if p.Exists {
-			d.pendingDownload = &pendingDownloadState{ResumeMode: m.mode, URL: p.URL, Filename: p.Filename, Path: p.Path, RemoteBytes: p.RemoteBytes, ExistingBytes: p.ExistingBytes}
-			m.mode = modeOverwrite
+			d.pendingDownload = &pendingDownloadState{PreparedDownload: p, TorrentID: msg.torrentID, Request: requestID{m.setup.Generation}}
 			m.errText = ""
 			m.status = "Existing file found"
 			return *m, nil
 		}
-		return m.startPendingDownload(p.URL, p.Filename)
+		return m.startPreparedDownload(msg.torrentID, p, false)
 	case managedDownloadStatusMsg:
 		if d.bulk != nil && d.bulk.QueueID != 0 && !d.bulk.isFinished() {
 			return *m, nil
@@ -180,13 +190,17 @@ func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		d.download = new(msg.download)
 		d.observationFailed = false
-		if msg.err != nil || d.download.IsError() {
-			m.status = "Managed download failed"
+		if d.download.IsComplete() {
+			d.downloadBackendErr = nil
+			if errors.Is(msg.err, download.ErrBackendLost) {
+				d.downloadBackendErr = msg.err
+			}
+			m.status = "Download complete"
 			m.errText = ""
 			return *m, nil
 		}
-		if d.download.IsComplete() {
-			m.status = "Download complete"
+		if msg.err != nil || d.download.IsError() {
+			m.status = "Managed download failed"
 			m.errText = ""
 			return *m, nil
 		}
@@ -211,11 +225,31 @@ func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 	return *m, nil
 }
 
-func (m *Model) startPendingDownload(url string, filename string) (tea.Model, tea.Cmd) {
+func (d *downloadsModel) showTransfer(ref app.DownloadRef, transfer models.ManagedDownload) {
+	if d.downloadRef != ref {
+		d.downloadTorrentID = ""
+		d.downloadBackendErr = nil
+	}
+	d.downloadRef, d.download = ref, new(transfer)
+}
+
+func (m *Model) startPreparedDownload(torrentID string, prepared app.PreparedDownload, overwrite bool) (tea.Model, tea.Cmd) {
 	m.pendingDownload = nil
+	if m.bulk.ownsAdmission() {
+		m.errText = "Bulk download is already active"
+		return *m, nil
+	}
+	if m.admission.InFlight {
+		m.status = "Starting download"
+		return *m, nil
+	}
 	m.loading = true
-	cmd := m.beginFeature(setupFeature, func(ctx context.Context) tea.Cmd {
-		return startManagedDownloadCmd(ctx, m.runtime, m.downloads, url, filename)
+	cmd := m.beginFeature(admissionFeature, func(ctx context.Context) tea.Cmd {
+		return operationCmd(ctx, m.runtime, func(ctx context.Context) tea.Msg {
+			start, err := m.downloads.StartPrepared(ctx, prepared, overwrite)
+			return managedDownloadMsg{ref: start.Snapshot.Ref, torrentID: torrentID,
+				result: models.ManagedDownloadStart{Download: start.Snapshot.Download, Reused: start.Reused}, err: err}
+		})
 	})
 	return *m, cmd
 }
@@ -233,17 +267,12 @@ func handoffCmd(ctx context.Context, runtime *app.Runtime, service BatchService,
 	})
 }
 
-func resolveDownloadCmd(ctx context.Context, runtime *app.Runtime, prepare func(context.Context, models.DownloadTarget) (app.PreparedDownload, error), target models.DownloadTarget) tea.Cmd {
-	return operationCmd(ctx, runtime, func(ctx context.Context) tea.Msg {
-		prepared, err := prepare(ctx, target)
-		return resolvedDownloadMsg{prepared: prepared, err: err}
-	})
-}
-
-func startManagedDownloadCmd(ctx context.Context, runtime *app.Runtime, service DownloadService, url string, filename string) tea.Cmd {
-	return operationCmd(ctx, runtime, func(ctx context.Context) tea.Msg {
-		result, err := service.Start(ctx, url, filename)
-		return managedDownloadMsg{ref: result.Snapshot.Ref, result: models.ManagedDownloadStart{Download: result.Snapshot.Download, Reused: result.Reused}, err: err}
+func (m *Model) resolveDownload(torrentID string, target models.DownloadTarget) tea.Cmd {
+	return m.beginFeature(setupFeature, func(ctx context.Context) tea.Cmd {
+		return operationCmd(ctx, m.runtime, func(ctx context.Context) tea.Msg {
+			prepared, err := m.prepareDownload(ctx, target)
+			return resolvedDownloadMsg{torrentID: torrentID, prepared: prepared, err: err}
+		})
 	})
 }
 

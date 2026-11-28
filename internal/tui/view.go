@@ -23,7 +23,7 @@ func renderView(m Model) string {
 		bg := appStyle.Render(renderBackground(m))
 		return boundView(renderOverlayOnBackground(bg, renderPopupContent(m), m.width, m.height), m.width, m.height)
 	}
-	if activityBase(m.mode) && ((m.width > 0 && m.width < 40) || (m.height > 0 && m.height < 12)) {
+	if activityBase(m.mode) && compactViewport(m.width, m.height) {
 		return renderCompactMain(m)
 	}
 	return boundView(appStyle.Render(renderBackground(m)), m.width, m.height)
@@ -203,7 +203,7 @@ func renderDownloadView(m Model) string {
 	header := renderHeaderLine(renderCompactHeader(m.version, username(m)), m, innerWidth)
 
 	lines := []string{header, ""}
-	if m.download == nil {
+	if m.download == nil || m.standaloneStarting() {
 		lines = append(lines, m.spinner.View()+" "+mutedStyle.Render("preparing download..."))
 	} else {
 		d := m.download
@@ -274,7 +274,7 @@ func renderTorrentList(m Model, width, height int) string {
 	columns := tableColumns(colWidth, showScrollbar)
 	header := markPadding + renderTableHeader(columns, m.sortColumn, m.sortAscending, colWidth)
 	headerDiv := dividerLine(width)
-	start, end := torrentListWindow(len(vis), m.selectedIdx, bodyHeight)
+	start, end := listWindow(len(vis), m.selectedIdx, bodyHeight)
 	thumbTop, thumbSize := scrollbarThumb(len(vis), bodyHeight, start)
 
 	var bodyLines []string
@@ -370,27 +370,6 @@ func renderHeaderLine(header string, m Model, width int) string {
 		gap = 2
 	}
 	return left + strings.Repeat(" ", gap) + working
-}
-
-func listFooter(m Model) string {
-	footer := renderShortcutFooter(m.renderShortcutDefs(), m)
-	if m.mode == modeMain && m.batchMode {
-		footer += footerSepStyle.Render("  ──  ") + warnStyle.Render(fmt.Sprintf("marked: %d", len(m.batchSelected)))
-	}
-	return footer
-}
-
-func detailFooter() string {
-	m := Model{mode: modeDetail, detail: &models.TorrentInfo{Status: "downloaded"}}
-	return renderShortcutFooter(m.renderShortcutDefs(), m)
-}
-
-func downloadFooter(download *models.ManagedDownload, canDeleteTorrent bool) string {
-	m := Model{mode: modeDownload, download: download}
-	if canDeleteTorrent {
-		m.downloadTorrentID = "torrent"
-	}
-	return renderShortcutFooter(m.renderShortcutDefs(), m)
 }
 
 func managedDownloadStatusLabel(status models.ManagedDownloadStatus) string {
@@ -524,18 +503,11 @@ func formatDuration(value time.Duration) string {
 	return fmt.Sprintf("%ds", seconds)
 }
 
-func torrentListWindow(total, selected, visible int) (int, int) {
+func listWindow(total, selected, visible int) (int, int) {
 	if visible <= 0 || total <= visible {
 		return 0, total
 	}
-	start := selected - visible/2
-	if start < 0 {
-		start = 0
-	}
-	maxStart := total - visible
-	if start > maxStart {
-		start = maxStart
-	}
+	start := max(0, min(selected-visible/2, total-visible))
 	return start, start + visible
 }
 

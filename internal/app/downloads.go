@@ -96,7 +96,7 @@ func NewDownloadCoordinator(parent context.Context, backend download.Backend, di
 	return c
 }
 
-func (c *DownloadCoordinator) Start(ctx context.Context, url, filename string) (DownloadStart, error) {
+func (c *DownloadCoordinator) StartPrepared(ctx context.Context, prepared PreparedDownload, replace bool) (DownloadStart, error) {
 	if err := ctx.Err(); err != nil {
 		return DownloadStart{}, err
 	}
@@ -113,62 +113,62 @@ func (c *DownloadCoordinator) Start(ctx context.Context, url, filename string) (
 		// without another wait; polling owns recovery from query errors.
 		_, _ = c.Status(ctx, unobserved)
 	}
-	return c.startDownload(ctx, QueueLease{}, url, filename)
+	started, _, err := c.startDownload(ctx, QueueLease{}, prepared, replace)
+	return started, err
 }
 
-func (c *DownloadCoordinator) StartQueued(ctx context.Context, lease QueueLease, url, filename string) (DownloadStart, error) {
-	if lease.ID == 0 {
-		return DownloadStart{}, ErrStaleQueue
-	}
-	return c.startDownload(ctx, lease, url, filename)
-}
-
-func (c *DownloadCoordinator) startDownload(ctx context.Context, lease QueueLease, url, filename string) (DownloadStart, error) {
+// A waiter that leaves before admission resolves receives its exact reservation
+// so queue cleanup can drain it without relying on the current transfer.
+func (c *DownloadCoordinator) startDownload(ctx context.Context, lease QueueLease, prepared PreparedDownload, replace bool) (DownloadStart, *startReservation, error) {
 	if err := ctx.Err(); err != nil {
-		return DownloadStart{}, err
+		return DownloadStart{}, nil, err
 	}
 	c.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
-		return DownloadStart{}, err
+		return DownloadStart{}, nil, err
 	}
 	if c.closing || c.ctx.Err() != nil {
 		c.beginCloseLocked()
 		err := c.closedErrorLocked()
 		c.mu.Unlock()
-		return DownloadStart{}, err
+		return DownloadStart{}, nil, err
 	}
 	if lease.ID != 0 && c.lease != lease {
 		c.mu.Unlock()
-		return DownloadStart{}, ErrStaleQueue
+		return DownloadStart{}, nil, ErrStaleQueue
 	}
 	reservation, reused := c.start, true
 	if reservation == nil {
 		if c.current != nil && !c.current.Download.IsTerminal() {
 			result := DownloadStart{Snapshot: *c.current, Reused: true}
 			c.mu.Unlock()
-			return result, nil
+			return result, nil, nil
 		}
 		if lease.ID == 0 && c.lease.ID != 0 {
 			c.mu.Unlock()
-			return DownloadStart{}, ErrQueueActive
+			return DownloadStart{}, nil, ErrQueueActive
+		}
+		if replace && prepared.Path == "" {
+			c.mu.Unlock()
+			return DownloadStart{}, nil, errors.New("replacement requires a prepared destination path")
 		}
 		c.generation++
 		transferCtx, cancel := context.WithCancel(c.ctx)
 		reservation = &startReservation{generation: c.generation, done: make(chan struct{}), owner: lease.ID, cancel: cancel}
 		c.start = reservation
 		reused = false
-		request := models.ManagedDownloadRequest{URL: url, Dir: c.dir, Filename: downloadFilename(url, filename)}
+		request := prepared.request(c.dir, replace)
 		c.wg.Go(func() { c.runStart(transferCtx, cancel, reservation, request) })
 	}
 	c.mu.Unlock()
 	select {
 	case <-reservation.done:
-		return DownloadStart{Snapshot: reservation.snapshot, Reused: reused}, reservation.err
+		return DownloadStart{Snapshot: reservation.snapshot, Reused: reused}, nil, reservation.err
 	case <-ctx.Done():
-		return DownloadStart{}, ctx.Err()
+		return DownloadStart{}, reservation, ctx.Err()
 	case <-c.ctx.Done():
-		return DownloadStart{}, c.closedError()
+		return DownloadStart{}, reservation, c.closedError()
 	}
 }
 
@@ -255,61 +255,80 @@ func (c *DownloadCoordinator) ReleaseQueue(lease QueueLease) error {
 	return nil
 }
 
-// CancelQueued retains the lease until a terminal observation proves that the
-// owned transfer stopped. A zero ref also covers cancellation during admission.
-func (c *DownloadCoordinator) CancelQueued(ctx context.Context, lease QueueLease, ref DownloadRef) error {
+func (c *DownloadCoordinator) cancelQueuedAdmission(ctx context.Context, lease QueueLease, reservation *startReservation) (DownloadSnapshot, error) {
 	c.mu.Lock()
 	if lease.ID == 0 || c.lease != lease {
 		c.mu.Unlock()
-		return ErrStaleQueue
+		return DownloadSnapshot{}, ErrStaleQueue
 	}
-	reservation := c.start
-	if ref != (DownloadRef{}) && (c.current == nil || c.current.Ref != ref || c.owner != lease.ID || (reservation != nil && reservation.generation != ref.Generation)) {
+	if reservation.owner != lease.ID || reservation.generation != c.generation {
 		c.mu.Unlock()
-		return ErrStaleDownload
+		return DownloadSnapshot{}, ErrStaleDownload
 	}
-	if reservation != nil && reservation.owner == lease.ID {
-		reservation.cancel()
-	} else if c.current != nil && c.owner == lease.ID && c.transfer != nil {
+	reservation.cancel()
+	c.mu.Unlock()
+	select {
+	case <-reservation.done:
+		if errors.Is(reservation.err, download.ErrUncertainStart) {
+			return DownloadSnapshot{}, reservation.err
+		}
+		return c.CancelQueued(ctx, lease, reservation.snapshot.Ref)
+	case <-ctx.Done():
+		return DownloadSnapshot{}, c.stopUnconfirmed(lease, reservation.generation, ctx.Err())
+	}
+}
+
+// CancelQueued returns the terminal observation for the exact owned transfer.
+// A zero ref means the item did not start, not that any owned transfer matches.
+func (c *DownloadCoordinator) CancelQueued(ctx context.Context, lease QueueLease, ref DownloadRef) (DownloadSnapshot, error) {
+	c.mu.Lock()
+	if lease.ID == 0 || c.lease != lease {
+		c.mu.Unlock()
+		return DownloadSnapshot{}, ErrStaleQueue
+	}
+	if ref == (DownloadRef{}) {
+		c.mu.Unlock()
+		return DownloadSnapshot{}, nil
+	}
+	if c.current == nil || c.current.Ref != ref || c.owner != lease.ID || c.generation != ref.Generation {
+		c.mu.Unlock()
+		return DownloadSnapshot{}, ErrStaleDownload
+	}
+	if c.current.Download.IsTerminal() {
+		snapshot := *c.current
+		c.mu.Unlock()
+		return snapshot, nil
+	}
+	if c.transfer != nil {
 		c.transfer()
 	}
-	c.mu.Unlock()
-	if reservation != nil {
-		select {
-		case <-reservation.done:
-		case <-ctx.Done():
-			return c.stopUnconfirmed(ctx.Err())
-		}
-	}
-	c.mu.Lock()
-	if errors.Is(c.fault, download.ErrUncertainStart) {
-		err := c.fault
-		c.mu.Unlock()
-		return err
-	}
-	if c.current == nil || c.owner != lease.ID || c.current.Download.IsTerminal() {
-		c.mu.Unlock()
-		return nil
-	}
-	ref = c.current.Ref
 	c.mu.Unlock()
 	for {
 		snapshot, err := c.Status(ctx, ref)
 		if snapshot.Ref == ref && snapshot.Download.IsTerminal() {
-			return nil
+			return snapshot, nil
 		}
-		if err != nil && (ctx.Err() != nil || errors.Is(err, download.ErrClosed) || errors.Is(err, ErrStaleDownload) || errors.Is(err, download.ErrUncertainStart) || errors.Is(err, ErrTransferStopUnconfirmed)) {
-			return c.stopUnconfirmed(err)
+		if errors.Is(err, ErrStaleDownload) {
+			return DownloadSnapshot{}, err
+		}
+		if err != nil && (ctx.Err() != nil || errors.Is(err, download.ErrClosed) || errors.Is(err, download.ErrUncertainStart) || errors.Is(err, ErrTransferStopUnconfirmed)) {
+			return DownloadSnapshot{}, c.stopUnconfirmed(lease, ref.Generation, err)
 		}
 		if err := waitBatch(ctx, time.Second); err != nil {
-			return c.stopUnconfirmed(err)
+			return DownloadSnapshot{}, c.stopUnconfirmed(lease, ref.Generation, err)
 		}
 	}
 }
 
-func (c *DownloadCoordinator) stopUnconfirmed(cause error) error {
+func (c *DownloadCoordinator) stopUnconfirmed(lease QueueLease, generation uint64, cause error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.lease != lease {
+		return ErrStaleQueue
+	}
+	if c.generation != generation {
+		return ErrStaleDownload
+	}
 	c.fault = errors.Join(ErrTransferStopUnconfirmed, c.fault, cause)
 	c.beginCloseLocked()
 	return c.fault
@@ -379,11 +398,13 @@ func (c *DownloadCoordinator) runStatus(query *statusQuery) {
 	query.snapshot = *c.current
 	query.err = err
 	c.queryErr = err
-	if err == nil && !c.current.Download.IsTerminal() {
+	// Backend health and the already-confirmed transfer result are separate.
+	lost := errors.Is(err, download.ErrBackendLost)
+	if !c.current.Download.IsTerminal() && (err == nil || lost && observed.IsTerminal()) {
 		observed = mergeDownload(observed, c.current.Download)
 		observed.GID = query.ref.GID
 		query.snapshot.Download = observed
-	} else if errors.Is(err, download.ErrBackendLost) && !c.current.Download.IsTerminal() {
+	} else if lost && !c.current.Download.IsTerminal() {
 		query.snapshot.Download.Status = models.ManagedDownloadStatusError
 		query.snapshot.Download.ErrorMessage = err.Error()
 	}

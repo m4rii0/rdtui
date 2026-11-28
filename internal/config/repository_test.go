@@ -5,8 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/m4rii0/rdtui/pkg/models"
 )
@@ -73,36 +74,26 @@ func TestExplicitTokenSaveUsesEnteredToken(t *testing.T) {
 }
 
 type gatedPreferenceStore struct {
-	mu      sync.Mutex
-	prefs   Config
-	saves   int
+	*Store
+	saving  atomic.Bool
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (s *gatedPreferenceStore) LoadPreferences() (Config, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.prefs, nil
-}
-
 func (s *gatedPreferenceStore) SaveConfig(prefs Config) error {
-	s.mu.Lock()
-	s.saves++
-	first := s.saves == 1
-	s.mu.Unlock()
-	if first {
+	if !s.saving.Swap(true) {
 		close(s.entered)
 		<-s.release
 	}
-	s.mu.Lock()
-	s.prefs = prefs
-	s.mu.Unlock()
-	return nil
+	return s.Store.SaveConfig(prefs)
 }
 
 func TestConcurrentPreferenceUpdatesPreserveBothChanges(t *testing.T) {
-	store := &gatedPreferenceStore{entered: make(chan struct{}), release: make(chan struct{})}
+	store := &gatedPreferenceStore{
+		Store:   NewStoreAt(t.TempDir()),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
 	repo, err := NewRepository(store, Overrides{}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -115,32 +106,24 @@ func TestConcurrentPreferenceUpdatesPreserveBothChanges(t *testing.T) {
 		})
 	}()
 	<-store.entered
-	// Mutex waits are not durably blocked in testing/synctest. Probe the actual
-	// admission lock while the first save is gated, rather than merely observing
-	// a goroutine before Update. If serialization is removed, force the second
-	// commit to finish first, making the lost update deterministic too.
-	admission := make(chan bool)
+	secondStarted := make(chan struct{})
 	go func() {
-		unserialized := repo.mu.TryLock()
-		if unserialized {
-			repo.mu.Unlock()
-		}
-		admission <- unserialized
+		close(secondStarted)
 		secondDone <- repo.Update(func(prefs *Config) error {
 			prefs.DefaultDownloadDir = "/changed/downloads"
 			return nil
 		})
 	}()
-	unserialized := <-admission
-	var secondErr error
-	if unserialized {
-		secondErr = <-secondDone
+	<-secondStarted
+	// Let an overlapping update finish first if the repository permits it;
+	// the contract is that both edits survive, not how they are serialized.
+	select {
+	case err := <-secondDone:
+		secondDone <- err
+	case <-time.After(25 * time.Millisecond):
 	}
 	close(store.release)
-	firstErr := <-firstDone
-	if !unserialized {
-		secondErr = <-secondDone
-	}
+	firstErr, secondErr := <-firstDone, <-secondDone
 	if firstErr != nil || secondErr != nil {
 		t.Fatalf("updates failed: %v, %v", firstErr, secondErr)
 	}
@@ -277,5 +260,32 @@ func TestRepositoryRejectsUnreadablePreferences(t *testing.T) {
 	}
 	if _, err := NewRepository(store, Overrides{}, t.TempDir()); err == nil {
 		t.Fatal("malformed preferences accepted")
+	}
+}
+
+func TestResolveValidatesEffectiveEndpoints(t *testing.T) {
+	home := t.TempDir()
+	for _, endpoint := range []string{
+		"/relative", "ftp://example.test", "http://", "https://user:secret@example.test",
+		"https://example.test?q=x", "https://example.test/#fragment", "https://example.test/#",
+		"http://127.0.0.1:65536", "http://[::1]:0",
+		"http://localhost]/oauth/v2", "http://local[host/oauth/v2", "http://[::1]]/oauth/v2",
+		"http://[example.test]/oauth/v2", "http://[127.0.0.1]/oauth/v2", "http://::1/oauth/v2",
+	} {
+		if _, err := Resolve(Config{}, Overrides{OAuthBaseURL: endpoint}, home); err == nil || !strings.Contains(err.Error(), "oauth_base_url") {
+			t.Errorf("invalid OAuth base URL %s: %v", endpoint, err)
+		}
+		if _, err := Resolve(Config{APIBaseURL: endpoint}, Overrides{}, home); err == nil || !strings.Contains(err.Error(), "api_base_url") {
+			t.Errorf("invalid API base URL %s: %v", endpoint, err)
+		}
+	}
+	for _, endpoint := range []string{
+		"https://provider.example./custom%2Fpath/", "http://localhost/rest",
+		"http://127.0.0.1:8080/rest", "http://[::1]:65535/rest", "http://[fe80::1%25eth0]/rest",
+	} {
+		got, err := Resolve(Config{APIBaseURL: "invalid"}, Overrides{APIBaseURL: endpoint, OAuthBaseURL: endpoint}, home)
+		if err != nil || got.APIBaseURL != endpoint || got.OAuthBaseURL != endpoint {
+			t.Errorf("valid custom endpoint %s changed or rejected: %+v, %v", endpoint, got, err)
+		}
 	}
 }

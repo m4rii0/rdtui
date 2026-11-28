@@ -7,39 +7,16 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/m4rii0/rdtui/internal/auth"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
 // Authentication exposes display snapshots, never authoritative credentials.
-// The session manager remains the only token owner and request-time provider.
-type Authentication struct{ manager *auth.Manager }
-
-func (a *Authentication) Snapshot() models.AuthSession { return a.manager.Snapshot() }
-
-func (a *Authentication) Bootstrap(ctx context.Context) (*models.AuthSession, error) {
-	if _, err := a.manager.Bootstrap(ctx); err != nil {
-		return nil, err
-	}
-	return new(a.Snapshot()), nil
-}
-
-func (a *Authentication) AuthenticateWithToken(ctx context.Context, token string, persist bool) (*models.AuthSession, error) {
-	if _, err := a.manager.AuthenticateWithToken(ctx, token, persist); err != nil {
-		return nil, err
-	}
-	return new(a.Snapshot()), nil
-}
-
-func (a *Authentication) StartDeviceFlow(ctx context.Context) (models.DeviceCode, error) {
-	return a.manager.StartDeviceFlow(ctx)
-}
-
-func (a *Authentication) CompleteDeviceFlow(ctx context.Context, code models.DeviceCode) (*models.AuthSession, error) {
-	if _, err := a.manager.CompleteDeviceFlow(ctx, code); err != nil {
-		return nil, err
-	}
-	return new(a.Snapshot()), nil
+type Authentication interface {
+	Snapshot() models.AuthSession
+	Bootstrap(context.Context) (*models.AuthSession, error)
+	AuthenticateWithToken(ctx context.Context, token string, persist bool) (*models.AuthSession, error)
+	StartDeviceFlow(context.Context) (models.DeviceCode, error)
+	CompleteDeviceFlow(context.Context, models.DeviceCode) (*models.AuthSession, error)
 }
 
 func DefaultFileSelection(info models.TorrentInfo) []int {

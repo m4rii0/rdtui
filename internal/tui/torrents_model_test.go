@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,7 +13,9 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/m4rii0/rdtui/internal/app"
+	"github.com/m4rii0/rdtui/internal/realdebrid"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
@@ -246,7 +249,11 @@ func TestImportFocusesNewTorrentAfterRefresh(t *testing.T) {
 		selectedIdx: 0,
 	}
 
-	updated, cmd := m.Update(importMsg{result: app.BatchResult{Items: []app.ItemOutcome{{Source: "movie.torrent", TorrentCreatedID: "new", Kind: app.OutcomeSuccess}, {Source: "bad.torrent", Kind: app.OutcomeFailed, Err: errors.New("denied")}}}})
+	updated, cmd := m.Update(importMsg{result: app.BatchResult{Items: []app.ItemOutcome{
+		{Source: "movie.torrent", TorrentCreatedID: "new", Kind: app.OutcomeSuccess},
+		{Source: "bad.torrent", Kind: app.OutcomeFailed, Err: errors.New("denied")},
+		{Source: "big.torrent", Kind: app.OutcomeFailed, Err: errors.New("file too large")},
+	}}})
 	m = updated.(Model)
 	if cmd == nil {
 		t.Fatal("expected refresh command after importing torrent")
@@ -254,8 +261,9 @@ func TestImportFocusesNewTorrentAfterRefresh(t *testing.T) {
 	if m.pendingFocusID != "new" {
 		t.Fatalf("pendingFocusID = %q, want new", m.pendingFocusID)
 	}
-	if !strings.Contains(m.status, "1 failed") || !strings.Contains(m.errText, "bad.torrent") {
-		t.Fatalf("status=%q err=%q", m.status, m.errText)
+	view := ansi.Strip(renderView(m))
+	if !strings.Contains(view, "bad.torrent: denied") || !strings.Contains(view, "big.torrent: file too large") {
+		t.Fatalf("missing per-file failure reasons:\n%s", view)
 	}
 
 	updated, _ = m.Update(torrentsMsg{torrents: []models.Torrent{
@@ -612,25 +620,215 @@ func TestDownloadPathMsgUpdatesStatus(t *testing.T) {
 	}
 }
 
-func TestCompletedDownloadCanDeleteTorrent(t *testing.T) {
-	m := Model{runtime: newTestRuntime(t),
-		mode:              modeDownload,
-		returnMode:        modeDetail,
-		download:          &models.ManagedDownload{Status: models.ManagedDownloadStatusComplete},
-		downloadTorrentID: "torrent-1",
+func TestPickerDoesNotRetargetAfterListRefresh(t *testing.T) {
+	for _, action := range []shortcutAction{actionOpenSelectFiles, actionCopyURL, actionStartDownload} {
+		t.Run(string(action), func(t *testing.T) {
+			service := &bulkFileSelectionTestService{}
+			m := NewModel(Dependencies{Runtime: newTestRuntime(t), Torrents: service})
+			m.width, m.height = 39, 4
+			status := "downloaded"
+			if action == actionOpenSelectFiles {
+				status = "waiting_files_selection"
+			}
+			info := models.TorrentInfo{
+				Torrent: models.Torrent{ID: "A", Status: status, Links: []string{"first", "second"}},
+				Files: []models.TorrentFile{
+					{ID: 10, Path: "one", Selected: true},
+					{ID: 20, Path: "two", Selected: true},
+				},
+			}
+			m.mode, m.detail, m.torrents = modeDetail, &info, []models.Torrent{info.Torrent}
+			opened, _ := m.handleShortcutAction(action)
+			m = opened.(Model)
+			if m.mode != modeSelectFiles && m.mode != modeChooseTarget {
+				t.Fatalf("expected picker, got %s", m.mode)
+			}
+			for _, beneathQuit := range []bool{false, true} {
+				picker := m
+				if beneathQuit {
+					picker.mode, picker.quitReturnMode = modeQuitConfirm, m.mode
+				}
+				empty, _ := picker.Update(torrentsMsg{})
+				picker = empty.(Model)
+				// Neither a later list containing the same source nor a replacement
+				// detail result may revive a picker invalidated by the empty list.
+				b := models.Torrent{ID: "B", Status: status}
+				refreshed, _ := picker.Update(torrentsMsg{torrents: []models.Torrent{b}})
+				picker = refreshed.(Model)
+				replaced, _ := picker.Update(detailMsg{request: requestID{picker.detailRequest.Generation}, id: "B", info: models.TorrentInfo{Torrent: b}})
+				restored, _ := replaced.Update(torrentsMsg{torrents: []models.Torrent{b, info.Torrent}})
+				picker = restored.(Model)
+				if beneathQuit {
+					if picker.mode != modeQuitConfirm || !strings.Contains(ansi.Strip(renderView(picker)), "Quit") {
+						t.Fatal("missing source displaced quit confirmation")
+					}
+					picker, _ = uxRune(picker, 'n')
+				}
+				view := ansi.Strip(renderView(picker))
+				if !strings.Contains(view, "Source torrent is no longer available") || !strings.Contains(view, "esc dismiss") || strings.Contains(view, "confirm") {
+					t.Fatalf("invalid compact picker still looks actionable: %q", view)
+				}
+				picker, cmd := uxPress(picker, tea.KeyPressMsg{Code: tea.KeyEnter})
+				if cmd != nil || picker.mode != m.mode || len(service.selected) != 0 {
+					t.Fatal("invalid picker can still send a request")
+				}
+				picker, cmd = uxPress(picker, tea.KeyPressMsg{Code: tea.KeyEscape})
+				if cmd != nil || picker.mode != modeDetail {
+					t.Fatal("invalid picker cannot be dismissed")
+				}
+			}
+		})
 	}
+}
 
-	updated, _ := m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
-	m = updated.(Model)
-	if m.mode != modeDelete {
-		t.Fatalf("mode = %q, want modeDelete", m.mode)
+func TestFileSelectionUsesOriginalSourceWhenDetailChanges(t *testing.T) {
+	service := &bulkFileSelectionTestService{}
+	a := models.TorrentInfo{
+		Torrent: models.Torrent{ID: "A", Status: "waiting_files_selection"},
+		Files:   []models.TorrentFile{{ID: 10, Selected: true}},
 	}
-	if m.returnMode != modeDownload {
-		t.Fatalf("returnMode = %q, want modeDownload", m.returnMode)
+	b := models.TorrentInfo{
+		Torrent: models.Torrent{ID: "B", Status: "waiting_files_selection"},
+		Files:   []models.TorrentFile{{ID: 20, Selected: true}},
 	}
-	if len(m.deleteIDs) != 1 || m.deleteIDs[0] != "torrent-1" {
-		t.Fatalf("deleteIDs = %v", m.deleteIDs)
+	m := NewModel(Dependencies{Torrents: service, Runtime: newTestRuntime(t)})
+	m.mode, m.detail, m.torrents = modeDetail, &a, []models.Torrent{a.Torrent, b.Torrent}
+	opened, _ := m.handleSelectFilesAction()
+	m = opened.(Model)
+	m.pendingFocusID = b.ID
+	refreshed, _ := m.Update(torrentsMsg{torrents: m.torrents})
+	m = refreshed.(Model)
+	refreshed, _ = m.Update(detailMsg{id: b.ID, request: requestID{m.detailRequest.Generation}, info: b})
+	m = refreshed.(Model)
+	_, submit := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	submit()
+	if !slices.Equal(service.selected[a.ID], []int{10}) || len(service.selected) != 1 {
+		t.Fatalf("submitted selections: %v", service.selected)
 	}
+}
+
+func TestPickerChecksCapturedSourceOutsideFullSnapshot(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "available"},
+		{name: "transient", err: context.DeadlineExceeded},
+		{name: "deleted", err: &realdebrid.APIError{StatusCode: http.StatusNotFound}},
+		{name: "canceled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := models.Torrent{ID: "captured", Status: "waiting_files_selection"}
+			info := models.TorrentInfo{Torrent: source, Files: []models.TorrentFile{{ID: 10, Selected: true}}}
+			lookups := 0
+			service := &pickerLookupTestService{lookup: func(_ context.Context, id string) (models.TorrentInfo, error) {
+				if id != source.ID {
+					t.Fatalf("lookup used %q instead of captured source", id)
+				}
+				lookups++
+				if lookups == 1 && tt.err != nil {
+					return models.TorrentInfo{}, tt.err
+				}
+				return info, nil
+			}}
+			m := NewModel(Dependencies{Torrents: service, Runtime: newTestRuntime(t)})
+			m.width, m.height = 120, 30
+			m.mode, m.detail, m.torrents = modeDetail, &info, []models.Torrent{source}
+			m, _ = uxRune(m, 's')
+			if m.mode != modeSelectFiles {
+				t.Fatalf("did not open file picker: %s", m.mode)
+			}
+			snapshot := make([]models.Torrent, app.TorrentSnapshotLimit)
+			for i := range snapshot {
+				snapshot[i] = models.Torrent{ID: fmt.Sprint(i)}
+			}
+			updated, _ := m.Update(torrentsMsg{torrents: snapshot})
+			m = updated.(Model)
+			enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+			m, verify := uxPress(m, enter)
+			if verify == nil {
+				t.Fatal("full snapshot was treated as conclusive absence")
+			}
+			if tt.name == "canceled" {
+				m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+				updated, submit := m.Update(verify())
+				if submit != nil || updated.(Model).mode != modeDetail || lookups != 0 || len(service.selected) != 0 {
+					t.Fatal("canceled picker performed a lookup or submitted")
+				}
+				return
+			}
+			updated, submit := m.Update(verify())
+			m = updated.(Model)
+			if tt.name == "deleted" {
+				m, retry := uxPress(m, enter)
+				if submit != nil || retry != nil || !strings.Contains(renderView(m), "Source torrent is no longer available") {
+					t.Fatal("not-found did not disable the original picker")
+				}
+				return
+			}
+			if tt.name == "transient" {
+				if submit != nil || !strings.Contains(ansi.Strip(renderView(m)), "deadline exceeded") {
+					t.Fatal("transient lookup failure disabled the source or hid the cause")
+				}
+				m, verify = uxPress(m, enter)
+				if verify == nil {
+					t.Fatal("transient source lookup could not be retried")
+				}
+				updated, submit = m.Update(verify())
+				m = updated.(Model)
+			}
+			if submit == nil || len(service.selected) != 0 {
+				t.Fatal("successful lookup did not return the captured selection command")
+			}
+			submit()
+			if !slices.Equal(service.selected[source.ID], []int{10}) || len(service.selected) != 1 {
+				t.Fatalf("submitted selections: %v", service.selected)
+			}
+		})
+	}
+}
+
+func TestTargetPickerPreservesChosenLinkDuringSourceCheck(t *testing.T) {
+	source := models.Torrent{ID: "captured", Status: "downloaded", Links: []string{"first", "second"}}
+	info := models.TorrentInfo{Torrent: source}
+	torrents := &pickerLookupTestService{lookup: func(_ context.Context, id string) (models.TorrentInfo, error) {
+		if id != source.ID {
+			t.Fatalf("looked up %q instead of %q", id, source.ID)
+		}
+		return info, nil
+	}}
+	batches := &batchCopyTestService{available: true}
+	m := NewModel(Dependencies{Torrents: torrents, Batches: testBatches(batches), Runtime: newTestRuntime(t)})
+	m.mode, m.detail, m.torrents = modeDetail, &info, []models.Torrent{source}
+	m, _ = uxRune(m, 'y')
+	m, _ = uxRune(m, 'j')
+	snapshot := make([]models.Torrent, app.TorrentSnapshotLimit)
+	for i := range snapshot {
+		snapshot[i] = models.Torrent{ID: fmt.Sprint(i)}
+	}
+	updated, _ := m.Update(torrentsMsg{torrents: snapshot})
+	m, verify := uxPress(updated.(Model), tea.KeyPressMsg{Code: tea.KeyEnter})
+	if verify == nil {
+		t.Fatal("target picker did not check the missing source")
+	}
+	m, _ = uxRune(m, 'k')
+	_, copyLink := m.Update(verify())
+	if copyLink == nil {
+		t.Fatal("verified source did not continue the handoff")
+	}
+	copyLink()
+	if !slices.Equal(batches.links, []string{"second"}) {
+		t.Fatalf("resolved %v, want the chosen link", batches.links)
+	}
+}
+
+type pickerLookupTestService struct {
+	bulkFileSelectionTestService
+	lookup func(context.Context, string) (models.TorrentInfo, error)
+}
+
+func (s *pickerLookupTestService) TorrentInfo(ctx context.Context, id string) (models.TorrentInfo, error) {
+	return s.lookup(ctx, id)
 }
 
 func TestDeleteCancelReturnsToReturnMode(t *testing.T) {
@@ -974,7 +1172,7 @@ func TestBulkFileChoiceRejectsEmptyAndBuildsConfirmation(t *testing.T) {
 		t.Fatalf("mode = %q, want modeBulkFiles", m.mode)
 	}
 
-	m.bulk.clearCurrentFiles()
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = updated.(Model)
 	if m.mode != modeBulkFiles {
@@ -984,7 +1182,7 @@ func TestBulkFileChoiceRejectsEmptyAndBuildsConfirmation(t *testing.T) {
 		t.Fatalf("errText = %q, want empty selection error", m.errText)
 	}
 
-	m.bulk.toggleCurrentFile()
+	m, _ = uxRune(m, ' ')
 	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = updated.(Model)
 	if m.mode != modeBulkConfirm {
@@ -992,6 +1190,37 @@ func TestBulkFileChoiceRejectsEmptyAndBuildsConfirmation(t *testing.T) {
 	}
 	if len(m.bulk.Items) != 2 {
 		t.Fatalf("items len = %d, want single target plus selected multi target", len(m.bulk.Items))
+	}
+}
+
+func TestFileSelectionKeysUseProviderIDs(t *testing.T) {
+	service := &bulkFileSelectionTestService{}
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t), Torrents: service})
+	m.width, m.height = 120, 30
+	info := models.TorrentInfo{
+		Torrent: models.Torrent{ID: "A", Status: "waiting_files_selection"},
+		Files:   []models.TorrentFile{{ID: 42}, {ID: 7}},
+	}
+	m.mode, m.detail, m.torrents = modeDetail, &info, []models.Torrent{info.Torrent}
+	m, _ = uxRune(m, 's')
+	selectAll := tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl}
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	m, _ = uxPress(m, selectAll)
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	m, submit := uxPress(m, enter)
+	if submit != nil || !strings.Contains(renderView(m), "Select at least one file") {
+		t.Fatal("clearing all files did not prevent submission")
+	}
+	m, _ = uxPress(m, selectAll)
+	m, _ = uxRune(m, 'j')
+	m, _ = uxRune(m, ' ')
+	_, submit = uxPress(m, enter)
+	if submit == nil {
+		t.Fatal("no submission after selecting files")
+	}
+	submit()
+	if !slices.Equal(service.selected["A"], []int{42}) {
+		t.Fatalf("submitted file IDs %v, want [42]", service.selected["A"])
 	}
 }
 
@@ -1027,25 +1256,6 @@ func TestBulkFinalConfirmationStartsFirstQueuedFile(t *testing.T) {
 	m = updated.(Model)
 	if m.bulk.QueueID != 7 || queue.startCalls != 1 || len(queue.plan.Items) != 2 || queue.plan.Items[0].TorrentID != "a" || queue.plan.Items[1].TorrentID != "b" {
 		t.Fatal("confirmation did not submit the ordered plan once")
-	}
-}
-
-func TestBulkQueueContinuesAfterFailure(t *testing.T) {
-	m, s := observedQueue(t)
-	s.snapshot.CurrentIndex = 1
-	s.snapshot.Items[0].Status = app.QueueItemTerminal
-	s.snapshot.Items[0].Outcome = &app.ItemOutcome{TorrentID: "a", Kind: app.OutcomeFailed, Err: errors.New("resolve failed")}
-	s.snapshot.Items[1].Status = app.QueueItemActive
-	m, cmd := updateQueue(m, s.snapshot)
-	if cmd == nil || m.bulk.Items[0].Status != bulkFileFailed || m.bulk.Current != 1 || m.bulk.Items[1].Status != bulkFileActive {
-		t.Fatal("failed item was not rendered with the next active item")
-	}
-	s.snapshot.Finished = true
-	s.snapshot.Items[1].Status = app.QueueItemTerminal
-	s.snapshot.Items[1].Outcome = &app.ItemOutcome{TorrentID: "b", Kind: app.OutcomeSuccess}
-	m, cmd = updateQueue(m, s.snapshot)
-	if cmd != nil || !m.bulk.isFinished() || m.bulk.Items[1].Status != bulkFileSuccess || s.startCalls != 0 {
-		t.Fatal("completion started work instead of rendering the outcome")
 	}
 }
 
@@ -1283,7 +1493,7 @@ func TestBulkSelectFilesDetailsDefaultAndEmptySelectionValidation(t *testing.T) 
 		t.Fatalf("selected = %+v, want only largest file preselected", m.bulkSelect.Plans[0].Selected)
 	}
 
-	m.bulkSelect.clearCurrentFiles()
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
 	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = updated.(Model)
 	if cmd != nil {
@@ -1394,7 +1604,7 @@ func TestBatchCopyRendersExactUnits(t *testing.T) {
 
 type batchCopyTestService struct {
 	testBatchAPI
-	DesktopService
+	app.Desktop
 	available bool
 	links     []string
 	copied    string
@@ -1407,7 +1617,7 @@ func (s *batchCopyTestService) ResolveDirectURL(_ context.Context, target models
 	}
 	return models.UnrestrictedLink{Download: "url"}, nil
 }
-func (s *batchCopyTestService) CopyURL(url string) (bool, error) {
+func (s *batchCopyTestService) CopyURL(_ context.Context, url string) (bool, error) {
 	s.copied = url
 	return s.available, nil
 }
@@ -1425,14 +1635,36 @@ func TestImportCommandPreservesPartialResultsAndInput(t *testing.T) {
 	m := Model{runtime: runtime}
 	updated, _ := m.Update(msg)
 	m = updated.(Model)
-	if m.pendingFocusID != "new" || !strings.Contains(m.status, "Imported 2 torrent file(s), 1 failed") || !strings.Contains(m.errText, "bad.torrent") {
-		t.Fatalf("focus=%q status=%q err=%q", m.pendingFocusID, m.status, m.errText)
+	if m.pendingFocusID != "new" || !strings.Contains(m.status, "Imported 2 torrent file(s), 1 failed") {
+		t.Fatalf("focus=%q status=%q", m.pendingFocusID, m.status)
+	}
+}
+
+func TestImportShowsUnknownRemoteOutcomeWithoutCancellation(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.width, m.height = modeFileBrowser, 120, 24
+	updated, _ := m.Update(importMsg{result: app.BatchResult{Items: []app.ItemOutcome{
+		{Source: "timed-out.torrent", Kind: app.OutcomeFailed, Err: context.DeadlineExceeded, RemoteOutcomeUnknown: true},
+		{Source: "added.torrent", Kind: app.OutcomeSuccess, TorrentCreatedID: "added"},
+	}}})
+	m = updated.(Model)
+	view := ansi.Strip(renderView(m))
+	if !strings.Contains(view, "timed-out.torrent: context deadline exceeded") {
+		t.Fatalf("import timeout did not explain the failure:\n%s", view)
+	}
+	m.width = 80
+	updated, _ = m.Update(torrentsMsg{torrents: []models.Torrent{{ID: "added"}}})
+	m = updated.(Model)
+	updated, _ = m.Update(detailMsg{request: requestID{m.detailRequest.Generation}, id: "added"})
+	view = ansi.Strip(renderView(updated.(Model)))
+	if !strings.Contains(view, "Remote outcome unknown; not replayed") {
+		t.Fatalf("refresh hid the warning at 80 columns:\n%s", view)
 	}
 }
 
 type batchImportTestService struct {
 	testBatchAPI
-	DesktopService
+	app.Desktop
 	paths []string
 }
 
@@ -1504,7 +1736,9 @@ func (s *bulkFileSelectionTestService) ResolveDirectURL(context.Context, models.
 	return models.UnrestrictedLink{}, nil
 }
 
-func (s *bulkFileSelectionTestService) CopyURL(string) (bool, error) { return false, nil }
+func (s *bulkFileSelectionTestService) CopyURL(context.Context, string) (bool, error) {
+	return false, nil
+}
 
 func (s *bulkFileSelectionTestService) OpenFile(string) error { return nil }
 

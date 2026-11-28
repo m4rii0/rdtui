@@ -32,7 +32,7 @@ func (s testBatchAdapter) AddTorrentPath(ctx context.Context, path string) (mode
 
 func testBatches(service interface {
 	testBatchAPI
-	DesktopService
+	app.Clipboard
 }) *app.BatchService {
 	return app.NewBatchService(testBatchAdapter{service}, service, nil)
 }

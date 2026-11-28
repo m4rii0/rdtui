@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/internal/auth"
 	"github.com/m4rii0/rdtui/internal/config"
@@ -97,8 +99,25 @@ func TestComposedRefreshRejectionRoutesToLogin(t *testing.T) {
 }
 
 func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	a := authApplication(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/user" {
+			if r.Header.Get("Authorization") == "Bearer obsolete" {
+				close(entered)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":"rejected obsolete credential"}`)
+				return
+			}
+			if r.Header.Get("Authorization") == "Bearer replacement" {
+				_, _ = io.WriteString(w, `{"username":"winner"}`)
+				return
+			}
 			_, _ = io.WriteString(w, `{"username":"fixture"}`)
 			return
 		}
@@ -133,22 +152,25 @@ func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
 	snapshot.Items[1].Outcome = &app.ItemOutcome{TorrentID: "b", Kind: app.OutcomeFailed, Err: oldErr}
 	snapshot.Finished = true
 	queue.snapshot = snapshot
+	done := make(chan tea.Msg, 1)
+	go func() { done <- authTokenCmd(t.Context(), a.Runtime, a.Auth, "obsolete")() }()
+	select {
+	case <-entered:
+	case msg := <-done:
+		t.Fatalf("candidate did not reach validation: %T", msg)
+	}
 	replacement, err := a.Auth.AuthenticateWithToken(t.Context(), "replacement", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, _ := m.Update(authMsg{session: replacement})
-	m = updated.(Model)
-	updated, _ = m.handleDownloadAction()
-	m = updated.(Model)
-	updated, poll := m.handleShortcutAction(actionRefresh)
-	m = updated.(Model)
-	if poll == nil {
-		t.Fatal("no queue poll after login")
+	m.torrentService = &bulkFileSelectionTestService{}
+	unblock()
+	loser := (<-done).(authMsg)
+	if !errors.Is(loser.err, auth.ErrSessionReplaced) || loser.session != nil {
+		t.Fatalf("late login did not report replacement: %+v", loser)
 	}
-	updated, _ = m.Update(poll())
-	m = updated.(Model)
-	if m.mode != modeBulkDownload || m.session == nil || a.Auth.Snapshot().Method != models.AuthMethodToken {
+	m = applySessionRefresh(m, loser)
+	if m.mode != modeMain || !m.bulk.isFinished() || m.session == nil || m.session.User.Username != "winner" {
 		t.Fatal("unseen historical rejection invalidated replacement session")
 	}
 	if outcome := m.bulk.Snapshot.Items[1].Outcome; outcome == nil || !errors.Is(outcome.Err, oldErr) {
@@ -169,4 +191,24 @@ func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
 	if m.mode != modeAuthChoice || m.session != nil {
 		t.Fatal("real replacement-session rejection suppressed")
 	}
+}
+
+// Deliver the immediate login commands, leaving future polling ticks to the event loop.
+func applySessionRefresh(m Model, login tea.Msg) Model {
+	updated, cmd := m.Update(login)
+	m = updated.(Model)
+	if cmd == nil {
+		return m
+	}
+	switch msg := cmd().(type) {
+	case tea.BatchMsg:
+		for _, read := range msg {
+			updated, _ = m.Update(read())
+			m = updated.(Model)
+		}
+	default:
+		updated, _ = m.Update(msg)
+		m = updated.(Model)
+	}
+	return m
 }

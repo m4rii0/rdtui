@@ -41,7 +41,7 @@ func TestLeavingDownloadDoesNotStopRuntime(t *testing.T) {
 
 type batchCancelService struct {
 	testBatchAPI
-	DesktopService
+	app.Desktop
 	cancel context.CancelFunc
 	ids    []string
 }

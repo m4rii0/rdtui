@@ -46,7 +46,7 @@ func TestMainStableGeometry(t *testing.T) {
 					if len(lines) != size[1] {
 						t.Fatalf("%s height=%d want=%d", variant, len(lines), size[1])
 					}
-					if !strings.Contains(ansi.Strip(lines[size[1]-2]), "?") {
+					if !strings.Contains(ansi.Strip(lines[size[1]-2]), "↑↓ move") {
 						t.Fatalf("footer moved: %s", view)
 					}
 					if !strings.Contains(ansi.Strip(lines[3]), "Status") {

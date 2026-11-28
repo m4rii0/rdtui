@@ -52,7 +52,7 @@ func (b *bulkDownloadState) plan() app.BulkPlan {
 }
 
 func (m Model) startBulkQueue() (tea.Model, tea.Cmd) {
-	if m.bulk.Starting || m.bulk.QueueID != 0 {
+	if m.admission.InFlight || m.bulk.Starting || m.bulk.QueueID != 0 {
 		return m, nil
 	}
 	if m.bulkQueue == nil {
@@ -83,15 +83,15 @@ func (m Model) handleBulkStarted(msg bulkStartedMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		m.errText = msg.err.Error()
 		if msg.active != nil {
-			m.downloadRef, m.download = msg.active.Ref, new(msg.active.Download)
-			m.downloadTorrentID = "" // Never attribute an unrelated transfer to this plan.
+			m.showTransfer(msg.active.Ref, msg.active.Download)
 			if m.mode == modeBulkDownload {
-				m.returnMode, m.mode = modeBulkConfirm, modeDownload
+				m.transferReturnMode, m.mode = modeBulkConfirm, modeDownload
 			}
 			cmd := m.pollDownload()
 			return m, cmd
 		}
 		if m.mode == modeBulkDownload {
+			m.transferReturnMode = ""
 			m.mode = modeBulkConfirm
 		}
 		return m, nil
@@ -104,7 +104,7 @@ func (m Model) handleBulkStarted(msg bulkStartedMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) pollBulkQueue() tea.Cmd {
-	if m.bulk == nil || m.bulk.QueueID == 0 || m.bulk.isFinished() || m.queuePoll.InFlight {
+	if m.observationPaused || m.bulk == nil || m.bulk.QueueID == 0 || m.bulk.isFinished() || m.queuePoll.InFlight {
 		return nil
 	}
 	ctx, request := m.queuePoll.begin(m.runtime.Context())
@@ -134,21 +134,6 @@ func (m Model) acceptsBulkSnapshot(msg bulkSnapshotMsg) bool {
 }
 
 func (m Model) handleBulkSnapshot(msg bulkSnapshotMsg) (tea.Model, tea.Cmd) {
-	// Queue observations may discover a decision while the user is answering
-	// quit. Apply them to its underlying screen without reinterpreting the
-	// user's next safe-cancel key as an overwrite confirmation.
-	if m.mode == modeQuitConfirm {
-		m.mode = m.quitReturnMode
-		updated, cmd := m.applyBulkSnapshot(msg)
-		result := updated.(Model)
-		result.quitReturnMode = result.mode
-		result.mode = modeQuitConfirm
-		return result, cmd
-	}
-	return m.applyBulkSnapshot(msg)
-}
-
-func (m Model) applyBulkSnapshot(msg bulkSnapshotMsg) (tea.Model, tea.Cmd) {
 	if !m.acceptsBulkSnapshot(msg) {
 		return m, nil
 	}
@@ -162,25 +147,26 @@ func (m Model) applyBulkSnapshot(msg bulkSnapshotMsg) (tea.Model, tea.Cmd) {
 	m.loading = false
 	m.download = nil
 	if msg.snapshot.Download != nil {
-		m.downloadRef = msg.snapshot.Download.Ref
-		m.download = new(msg.snapshot.Download.Download)
+		m.showTransfer(msg.snapshot.Download.Ref, msg.snapshot.Download.Download)
 	}
-	if pending := m.pendingDownload; pending != nil && pending.Queue != nil && pending.Queue.QueueID == msg.queueID &&
-		(pending.Queue.ItemIndex != msg.snapshot.CurrentIndex || !msg.snapshot.AwaitingOverwrite) {
-		if m.mode == modeOverwrite {
-			m.mode = pending.ResumeMode
-		}
-		m.pendingDownload = nil
-	}
-	if msg.snapshot.Finished {
-		if m.pendingDownload != nil && m.pendingDownload.Queue != nil && m.pendingDownload.Queue.QueueID == msg.queueID {
+	if pending := m.pendingDownload; pending != nil && pending.Queue != nil &&
+		(pending.Queue.QueueID != msg.queueID || pending.Queue.ItemIndex != msg.snapshot.CurrentIndex || !msg.snapshot.AwaitingOverwrite || msg.snapshot.Finished) {
+		// If another item already needs an answer, keep the visible prompt
+		// until dismissed. Its identity check rejects the obsolete answer.
+		if m.mode != modeOverwrite || !msg.snapshot.AwaitingOverwrite || msg.snapshot.Finished {
 			if m.mode == modeOverwrite {
-				m.mode = m.pendingDownload.ResumeMode
+				m.mode = pending.ResumeMode
 			}
 			m.pendingDownload = nil
 		}
+	}
+	if msg.snapshot.Finished {
 		success, failed, skipped := m.bulk.resultCounts()
-		m.status = "Bulk download complete: " + bulkSummaryLine(success, failed, skipped)
+		prefix := "Bulk download complete: "
+		if msg.snapshot.StopErr != nil {
+			prefix = "Bulk download stopped: "
+		}
+		m.status = prefix + bulkSummaryLine(success, failed, skipped)
 		if canceled := m.bulk.canceledCount(); canceled > 0 {
 			m.status += fmt.Sprintf(", %d canceled", canceled)
 		}
@@ -189,21 +175,12 @@ func (m Model) applyBulkSnapshot(msg bulkSnapshotMsg) (tea.Model, tea.Cmd) {
 	if item := m.bulk.currentItem(); item != nil {
 		m.status = fmt.Sprintf("Bulk downloading %d/%d: %s", m.bulk.Current+1, len(m.bulk.Items), bulkItemLabel(*item))
 	}
-	if msg.snapshot.AwaitingOverwrite {
+	if msg.snapshot.AwaitingOverwrite && m.pendingDownload == nil {
 		decision := app.QueueDecision{QueueID: msg.queueID, ItemIndex: msg.snapshot.CurrentIndex}
 		if m.bulk.DecidedItem == nil || m.bulk.DecidedItem.QueueID != decision.QueueID || m.bulk.DecidedItem.ItemIndex != decision.ItemIndex {
-			if m.pendingDownload == nil || m.pendingDownload.Queue == nil || *m.pendingDownload.Queue != decision {
-				resume := m.mode
-				if resume == modeSort {
-					resume = modeMain
-				}
-				m.pendingDownload = &pendingDownloadState{Queue: new(decision), ResumeMode: resume, Path: msg.snapshot.ExistingPath,
-					Filename: filepath.Base(msg.snapshot.ExistingPath), RemoteBytes: msg.snapshot.RemoteBytes, ExistingBytes: msg.snapshot.ExistingBytes}
-				if m.mode != modeSort {
-					m.mode = modeOverwrite
-				}
-				m.status = "Existing file found"
-			}
+			m.pendingDownload = &pendingDownloadState{Queue: new(decision), Path: msg.snapshot.ExistingPath,
+				Filename: filepath.Base(msg.snapshot.ExistingPath), RemoteBytes: msg.snapshot.RemoteBytes, ExistingBytes: msg.snapshot.ExistingBytes}
+			m.status = "Existing file found"
 		}
 	}
 	return m, m.nextBulkPoll()
@@ -214,7 +191,7 @@ func (m Model) nextBulkPoll() tea.Cmd {
 }
 
 func (m Model) decideBulkOverwrite(decision app.QueueDecision, overwrite bool) (tea.Model, tea.Cmd) {
-	if m.bulk == nil || decision.QueueID != m.bulk.QueueID || decision.ItemIndex != m.bulk.Current || m.bulk.isFinished() {
+	if m.bulk == nil || decision.QueueID != m.bulk.QueueID || decision.ItemIndex != m.bulk.Current || m.bulk.isFinished() || !m.bulk.Snapshot.AwaitingOverwrite {
 		return m, nil
 	}
 	decision.Overwrite = overwrite
@@ -342,36 +319,6 @@ func (b *bulkDownloadState) currentFilePlan() *bulkTorrentPlan {
 	return &b.Plans[b.FilePrompt]
 }
 
-func (b *bulkDownloadState) toggleCurrentFile() {
-	plan := b.currentFilePlan()
-	if plan == nil || b.FileCursor < 0 || b.FileCursor >= len(plan.Targets) {
-		return
-	}
-	if plan.Selected[b.FileCursor] {
-		delete(plan.Selected, b.FileCursor)
-		return
-	}
-	plan.Selected[b.FileCursor] = true
-}
-
-func (b *bulkDownloadState) selectAllCurrentFiles() {
-	plan := b.currentFilePlan()
-	if plan == nil {
-		return
-	}
-	for idx := range plan.Targets {
-		plan.Selected[idx] = true
-	}
-}
-
-func (b *bulkDownloadState) clearCurrentFiles() {
-	plan := b.currentFilePlan()
-	if plan == nil {
-		return
-	}
-	plan.Selected = map[int]bool{}
-}
-
 func (b *bulkDownloadState) selectedCurrentFileCount() int {
 	plan := b.currentFilePlan()
 	if plan == nil {
@@ -468,6 +415,10 @@ func (b *bulkDownloadState) isFinished() bool {
 	return b != nil && b.Snapshot.Finished
 }
 
+func (b *bulkDownloadState) ownsAdmission() bool {
+	return b != nil && (b.Starting || b.QueueID != 0 && !b.isFinished())
+}
+
 func (b *bulkDownloadState) resultCounts() (success int, failed int, skipped int) {
 	if b == nil {
 		return 0, 0, 0
@@ -560,34 +511,6 @@ func (b *bulkDownloadState) initCleanupSelection() {
 		}
 	}
 	b.CleanupCursor = 0
-}
-
-func (b *bulkDownloadState) toggleCleanupSelection() {
-	if b == nil || b.CleanupCursor < 0 || b.CleanupCursor >= len(b.Plans) {
-		return
-	}
-	id := b.Plans[b.CleanupCursor].ID
-	if b.CleanupSelected[id] {
-		delete(b.CleanupSelected, id)
-		return
-	}
-	b.CleanupSelected[id] = true
-}
-
-func (b *bulkDownloadState) selectAllCleanup() {
-	if b == nil {
-		return
-	}
-	for _, plan := range b.Plans {
-		b.CleanupSelected[plan.ID] = true
-	}
-}
-
-func (b *bulkDownloadState) clearCleanup() {
-	if b == nil {
-		return
-	}
-	b.CleanupSelected = map[string]bool{}
 }
 
 func (b *bulkDownloadState) cleanupSelectedIDs() []string {
@@ -698,7 +621,7 @@ func renderBulkOrderPopup(m Model) string {
 	}
 	title := headStyle.Render("◆ Bulk Download Order")
 	visibleH := max(1, popupW/3-6)
-	start, end := fileListWindow(len(m.bulk.Plans), m.bulk.Cursor, visibleH)
+	start, end := listWindow(len(m.bulk.Plans), m.bulk.Cursor, visibleH)
 	lines := []string{mutedStyle.Render("  Default order follows the current torrent view."), ""}
 	for idx := start; idx < end; idx++ {
 		plan := m.bulk.Plans[idx]
@@ -729,7 +652,7 @@ func renderBulkFilesPopup(m Model) string {
 	title := headStyle.Render("◆ Select Download Files") + "  " + mutedStyle.Render(scrollInd)
 	lines := []string{mutedStyle.Render("  " + truncateLine(plan.Name, innerW-4)), ""}
 	visibleH := max(1, popupW/3-8)
-	start, end := fileListWindow(len(plan.Targets), m.bulk.FileCursor, visibleH)
+	start, end := listWindow(len(plan.Targets), m.bulk.FileCursor, visibleH)
 	for idx := start; idx < end; idx++ {
 		target := plan.Targets[idx]
 		cursor := "  "
@@ -799,7 +722,7 @@ func renderBulkCleanupPopup(m Model) string {
 		"",
 	}
 	visibleH := max(1, popupW/3-9)
-	start, end := fileListWindow(len(m.bulk.Plans), m.bulk.CleanupCursor, visibleH)
+	start, end := listWindow(len(m.bulk.Plans), m.bulk.CleanupCursor, visibleH)
 	outcomes := m.bulk.torrentOutcomes()
 	for idx := start; idx < end; idx++ {
 		plan := m.bulk.Plans[idx]
@@ -896,7 +819,7 @@ func renderBulkQueue(b *bulkDownloadState, width int, visible int) string {
 	if current < 0 {
 		current = len(b.Items) - 1
 	}
-	start, end := torrentListWindow(len(b.Items), current, visible)
+	start, end := listWindow(len(b.Items), current, visible)
 	lines := []string{fmt.Sprintf("  %s  %d / %d", mutedStyle.Render("Queue:"), clampIndex(current, len(b.Items))+1, len(b.Items))}
 	if start > 0 {
 		lines = append(lines, mutedStyle.Render("    ..."))

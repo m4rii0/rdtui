@@ -12,7 +12,6 @@ permissions:
 # Bound each test package so a regression fails instead of stalling CI.
 env:
   GOFLAGS: -timeout=2m
-  GOTOOLCHAIN: local
 
 jobs:
   verify:
@@ -39,3 +38,21 @@ jobs:
 
       - name: Race tests
         run: make test-race
+
+  native:
+    name: Native persistence, download and desktop integration (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: go test ./internal/config ./internal/download ./internal/debug
+      - run: go test -run 'TestExecProcess' ./internal/aria2
+      - if: runner.os == 'Windows'
+        run: go test -run 'Desktop' ./cmd/rdtui

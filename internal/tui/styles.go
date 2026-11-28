@@ -91,7 +91,6 @@ var (
 
 // ── ASCII banner ─────────────────────────────────────────────────────────────
 
-// appBanner is the figlet-style "rdtui" header.
 const appBannerRaw = "" +
 	"  ██████  ██████  ████████ ██    ██ ██\n" +
 	"  ██   ██ ██   ██    ██    ██    ██ ██\n" +
@@ -99,7 +98,6 @@ const appBannerRaw = "" +
 	"  ██   ██ ██   ██    ██    ██    ██ ██\n" +
 	"  ██   ██ ██████     ██     ██████  ██"
 
-// renderBanner returns the styled ASCII banner with optional version string.
 func renderBanner(version string) string {
 	banner := headStyle.Render(appBannerRaw)
 	if version != "" {
@@ -108,7 +106,6 @@ func renderBanner(version string) string {
 	return banner
 }
 
-// renderCompactHeader returns a single-line styled header for main/detail views.
 func renderCompactHeader(version, username string) string {
 	h := headStyle.Render("◆ rdtui")
 	if version != "" {
@@ -122,12 +119,10 @@ func renderCompactHeader(version, username string) string {
 
 // ── Decorator helpers ────────────────────────────────────────────────────────
 
-// sectionTitle renders a decorated section title: ◆ Title
 func sectionTitle(title string) string {
 	return headStyle.Render("◆ " + title)
 }
 
-// dividerLine renders a full-width ── divider in subtle color.
 func dividerLine(width int) string {
 	if width <= 0 {
 		width = 40

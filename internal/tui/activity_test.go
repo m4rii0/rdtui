@@ -50,6 +50,11 @@ func TestActivityStrip(t *testing.T) {
 	if !strings.Contains(ansi.Strip(renderView(m)), "Queue finished") {
 		t.Fatal("terminal queue not shown")
 	}
+	_, _ = m.admission.begin(m.runtime.Context())
+	if view := ansi.Strip(renderView(m)); !strings.Contains(view, "Starting download") || strings.Contains(view, "Queue finished") {
+		t.Fatalf("finished queue hid standalone admission: %s", view)
+	}
+	m.admission.invalidate()
 	m.downloadRef.Generation = 2
 	m.download.Filename = "newer.mkv"
 	if !strings.Contains(ansi.Strip(renderView(m)), "newer.mkv") {
@@ -111,6 +116,69 @@ func TestActivityNavigation(t *testing.T) {
 		next, cmd := m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
 		if next.(Model).mode != base || cmd != nil {
 			t.Fatal("a escaped a modal")
+		}
+	}
+}
+
+func TestActivityOpensStandaloneAdmissionBeforeSnapshot(t *testing.T) {
+	for _, previousQueue := range []bool{false, true} {
+		m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+		m.mode = modeDetail
+		if previousQueue {
+			m.bulk = &bulkDownloadState{QueueID: 1, Snapshot: app.QueueSnapshot{ID: 1, Finished: true}}
+		}
+		_, _ = m.admission.begin(m.runtime.Context())
+		m, cmd := uxRune(m, 'a')
+		if m.mode != modeDownload || cmd != nil {
+			t.Fatalf("activity during admission (previous queue %t) opened %s", previousQueue, m.mode)
+		}
+		if view := ansi.Strip(renderView(m)); !strings.Contains(view, "Starting download") {
+			t.Fatalf("admission is not visible: %s", view)
+		}
+		m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+		if m.mode != modeDetail {
+			t.Fatalf("escape from admission returned to %s instead of detail", m.mode)
+		}
+	}
+}
+
+func TestActivityReportsQueueStopAlongsideCompletedItems(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.width, m.height = modeMain, 100, 20
+	m.bulk = &bulkDownloadState{QueueID: 1}
+	snapshot := app.QueueSnapshot{ID: 1, CurrentIndex: 0, Finished: true, StopErr: errors.New("download backend terminated"),
+		Items: []app.QueueItemSnapshot{{Outcome: &app.ItemOutcome{Kind: app.OutcomeSuccess}}}}
+	updated, _ := m.Update(bulkSnapshotMsg{queueID: 1, request: requestID{m.queuePoll.Generation}, snapshot: snapshot})
+	m = updated.(Model)
+	for _, mode := range []mode{modeMain, modeBulkDownload} {
+		m.mode = mode
+		view := ansi.Strip(renderView(m))
+		for _, want := range []string{"Queue stopped", "1 complete", "download backend terminated"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("%s does not report %q: %s", mode, want, view)
+			}
+		}
+	}
+}
+
+func TestActivityInterruptionYieldsToConfirmationUntilItExpires(t *testing.T) {
+	for _, screen := range []mode{modeMain, modeDetail} {
+		m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+		m.mode, m.width, m.height = screen, 100, 24
+		m.detail = &models.TorrentInfo{Filename: "example.torrent"}
+		m.bulk = &bulkDownloadState{QueueID: 1, Snapshot: app.QueueSnapshot{
+			ID: 1, Finished: true, StopErr: errors.New("download backend terminated"),
+		}}
+		m.returnMode = screen
+		updated, _ := m.Update(selectFilesMsg{})
+		m = updated.(Model)
+		view := ansi.Strip(renderView(m))
+		if !strings.Contains(view, "Updated torrent file selection") || strings.Contains(view, "download backend terminated") {
+			t.Fatalf("%s: interruption hid newer confirmation:\n%s", screen, view)
+		}
+		updated, _ = m.Update(m.flash.id)
+		if view := ansi.Strip(renderView(updated.(Model))); !strings.Contains(view, "download backend terminated") {
+			t.Fatalf("%s: interruption did not return after timeout:\n%s", screen, view)
 		}
 	}
 }

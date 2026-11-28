@@ -200,7 +200,16 @@ func TestWindowsNativeDesktopLiteralPaths(t *testing.T) {
 		if result == 0 {
 			t.Fatal(callErr)
 		}
-		if got := windows.UTF16ToString(buffer[:]); !strings.EqualFold(got, path) {
+		got := windows.UTF16ToString(buffer[:])
+		expectedFile, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revealedFile, err := os.Stat(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(revealedFile, expectedFile) {
 			t.Fatalf("reveal resolved a different item: %q, want %q", got, path)
 		}
 	}
