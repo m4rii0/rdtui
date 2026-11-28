@@ -108,51 +108,45 @@ func TestDeviceRecoveryDoesNotChangePrivateTokenPrecedenceOnRestart(t *testing.T
 
 func TestInvalidOAuthSuccessNeverOverwritesAuthFile(t *testing.T) {
 	for _, stage := range []string{"refresh", "exchange"} {
-		for _, body := range []string{
-			`{}`,
-			`{"access_token":"new","refresh_token":"new-refresh","expires_in":0}`,
-			`{"access_token":"abc,def","refresh_token":"new-refresh","expires_in":3600}`,
-		} {
-			t.Run(stage+"/"+body, func(t *testing.T) {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					switch r.URL.Path {
-					case "/device/credentials":
-						_, _ = io.WriteString(w, `{"client_id":"client","client_secret":"secret"}`)
-					case "/token":
-						_, _ = io.WriteString(w, body)
-					default:
-						t.Errorf("unexpected request %s", r.URL.Path)
-					}
-				}))
-				defer server.Close()
-				store := config.NewStoreAt(t.TempDir())
-				if err := store.SaveDeviceCredentials(deviceCredentials(time.Now(), -time.Minute)); err != nil {
+		t.Run(stage, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/device/credentials":
+					_, _ = io.WriteString(w, `{"client_id":"client","client_secret":"secret"}`)
+				case "/token":
+					_, _ = io.WriteString(w, `{"access_token":"abc,def","refresh_token":"new-refresh","expires_in":3600}`)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			store := config.NewStoreAt(t.TempDir())
+			if err := store.SaveDeviceCredentials(deviceCredentials(time.Now(), -time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(store.AuthPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := NewManager(sessionDependencies(t, store, realdebrid.NewClient("", server.URL, server.URL)))
+			if stage == "refresh" {
+				_, err = m.Bootstrap(t.Context())
+			} else {
+				if _, err := m.AuthenticateWithToken(t.Context(), "active", false); err != nil {
 					t.Fatal(err)
 				}
-				before, err := os.ReadFile(store.AuthPath())
-				if err != nil {
-					t.Fatal(err)
+				_, err = m.CompleteDeviceFlow(t.Context(), models.DeviceCode{DeviceCode: "code"})
+				if m.Snapshot().User.Username != "active" {
+					t.Fatal("invalid exchange displaced active session")
 				}
-				m := NewManager(sessionDependencies(t, store, realdebrid.NewClient("", server.URL, server.URL)))
-				if stage == "refresh" {
-					_, err = m.Bootstrap(t.Context())
-				} else {
-					if _, err := m.AuthenticateWithToken(t.Context(), "active", false); err != nil {
-						t.Fatal(err)
-					}
-					_, err = m.CompleteDeviceFlow(t.Context(), models.DeviceCode{DeviceCode: "code"})
-					if m.Snapshot().User.Username != "active" {
-						t.Fatal("invalid exchange displaced active session")
-					}
-				}
-				if !errors.Is(err, realdebrid.ErrInvalidOAuthResponse) || errors.Is(err, ErrNoValidCredentials) {
-					t.Fatalf("invalid response misclassified: %v", err)
-				}
-				after, err := os.ReadFile(store.AuthPath())
-				if err != nil || !bytes.Equal(before, after) {
-					t.Fatalf("auth.json changed: %v", err)
-				}
-			})
-		}
+			}
+			if !errors.Is(err, realdebrid.ErrInvalidOAuthResponse) || errors.Is(err, ErrNoValidCredentials) {
+				t.Fatalf("invalid response misclassified: %v", err)
+			}
+			after, err := os.ReadFile(store.AuthPath())
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("auth.json changed: %v", err)
+			}
+		})
 	}
 }

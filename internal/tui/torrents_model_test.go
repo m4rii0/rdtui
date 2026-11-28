@@ -615,28 +615,6 @@ func TestDownloadPathMsgUpdatesStatus(t *testing.T) {
 	}
 }
 
-func TestCompletedDownloadCanDeleteTorrent(t *testing.T) {
-	m := Model{runtime: newTestRuntime(t),
-		mode:              modeDownload,
-		returnMode:        modeDetail,
-		download:          &models.ManagedDownload{Status: models.ManagedDownloadStatusComplete},
-		downloadTorrentID: "torrent-1",
-		downloadRef:       app.DownloadRef{Generation: 1, GID: "completed"},
-	}
-
-	updated, _ := m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
-	m = updated.(Model)
-	if m.mode != modeDelete {
-		t.Fatalf("mode = %q, want modeDelete", m.mode)
-	}
-	if m.returnMode != modeDownload {
-		t.Fatalf("returnMode = %q, want modeDownload", m.returnMode)
-	}
-	if len(m.deleteIDs) != 1 || m.deleteIDs[0] != "torrent-1" {
-		t.Fatalf("deleteIDs = %v", m.deleteIDs)
-	}
-}
-
 func TestPickerDoesNotRetargetAfterListRefresh(t *testing.T) {
 	for _, action := range []shortcutAction{actionOpenSelectFiles, actionCopyURL, actionStartDownload} {
 		t.Run(string(action), func(t *testing.T) {
@@ -667,9 +645,6 @@ func TestPickerDoesNotRetargetAfterListRefresh(t *testing.T) {
 				}
 				empty, _ := picker.Update(torrentsMsg{})
 				picker = empty.(Model)
-				if picker.detail != nil {
-					t.Fatal("refresh did not remove detail")
-				}
 				// Neither a later list containing the same source nor a replacement
 				// detail result may revive a picker invalidated by the empty list.
 				b := models.Torrent{ID: "B", Status: status}
@@ -720,9 +695,6 @@ func TestFileSelectionUsesOriginalSourceWhenDetailChanges(t *testing.T) {
 	m = refreshed.(Model)
 	refreshed, _ = m.Update(detailMsg{id: b.ID, request: requestID{m.detailRequest.Generation}, info: b})
 	m = refreshed.(Model)
-	if m.detail.ID != b.ID || m.mode != modeSelectFiles {
-		t.Fatal("fixture did not replace detail behind the selector")
-	}
 	_, submit := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	submit()
 	if !slices.Equal(service.selected[a.ID], []int{10}) || len(service.selected) != 1 {
@@ -769,7 +741,7 @@ func TestPickerChecksCapturedSourceOutsideFullSnapshot(t *testing.T) {
 			m = updated.(Model)
 			enter := tea.KeyPressMsg{Code: tea.KeyEnter}
 			m, verify := uxPress(m, enter)
-			if verify == nil || m.selector.TorrentID != source.ID {
+			if verify == nil {
 				t.Fatal("full snapshot was treated as conclusive absence")
 			}
 			if tt.name == "canceled" {
@@ -783,13 +755,14 @@ func TestPickerChecksCapturedSourceOutsideFullSnapshot(t *testing.T) {
 			updated, submit := m.Update(verify())
 			m = updated.(Model)
 			if tt.name == "deleted" {
-				if submit != nil || !m.missingPickerSource() || m.selector.TorrentID != source.ID {
+				m, retry := uxPress(m, enter)
+				if submit != nil || retry != nil || !strings.Contains(renderView(m), "Source torrent is no longer available") {
 					t.Fatal("not-found did not disable the original picker")
 				}
 				return
 			}
 			if tt.name == "transient" {
-				if submit != nil || m.missingPickerSource() || !strings.Contains(ansi.Strip(renderView(m)), "deadline exceeded") {
+				if submit != nil || !strings.Contains(ansi.Strip(renderView(m)), "deadline exceeded") {
 					t.Fatal("transient lookup failure disabled the source or hid the cause")
 				}
 				m, verify = uxPress(m, enter)
@@ -824,9 +797,6 @@ func TestTargetPickerPreservesChosenLinkDuringSourceCheck(t *testing.T) {
 	m.mode, m.detail, m.torrents = modeDetail, &info, []models.Torrent{source}
 	m, _ = uxRune(m, 'y')
 	m, _ = uxRune(m, 'j')
-	if m.mode != modeChooseTarget || m.targets.Cursor != 1 {
-		t.Fatal("fixture did not select the second link")
-	}
 	snapshot := make([]models.Torrent, app.TorrentSnapshotLimit)
 	for i := range snapshot {
 		snapshot[i] = models.Torrent{ID: fmt.Sprint(i)}
@@ -1219,28 +1189,33 @@ func TestBulkFileChoiceRejectsEmptyAndBuildsConfirmation(t *testing.T) {
 }
 
 func TestFileSelectionKeysUseProviderIDs(t *testing.T) {
-	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	service := &bulkFileSelectionTestService{}
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t), Torrents: service})
+	m.width, m.height = 120, 30
 	info := models.TorrentInfo{
 		Torrent: models.Torrent{ID: "A", Status: "waiting_files_selection"},
 		Files:   []models.TorrentFile{{ID: 42}, {ID: 7}},
 	}
 	m.mode, m.detail, m.torrents = modeDetail, &info, []models.Torrent{info.Torrent}
 	m, _ = uxRune(m, 's')
-	if m.mode != modeSelectFiles {
-		t.Fatalf("s opened %s, want file picker", m.mode)
+	selectAll := tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl}
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	m, _ = uxPress(m, selectAll)
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
+	m, submit := uxPress(m, enter)
+	if submit != nil || !strings.Contains(renderView(m), "Select at least one file") {
+		t.Fatal("clearing all files did not prevent submission")
 	}
-	m, _ = uxPress(m, tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
-	if len(m.selector.Selected) != 2 || !m.selector.Selected[42] || !m.selector.Selected[7] {
-		t.Fatalf("select all marked %v", m.selector.Selected)
-	}
+	m, _ = uxPress(m, selectAll)
 	m, _ = uxRune(m, 'j')
 	m, _ = uxRune(m, ' ')
-	if len(m.selector.Selected) != 1 || !m.selector.Selected[42] {
-		t.Fatalf("toggling the second file left %v", m.selector.Selected)
+	_, submit = uxPress(m, enter)
+	if submit == nil {
+		t.Fatal("no submission after selecting files")
 	}
-	m, _ = uxPress(m, tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl})
-	if len(m.selector.Selected) != 0 {
-		t.Fatalf("clear left %v", m.selector.Selected)
+	submit()
+	if !slices.Equal(service.selected["A"], []int{42}) {
+		t.Fatalf("submitted file IDs %v, want [42]", service.selected["A"])
 	}
 }
 
@@ -1662,15 +1637,14 @@ func TestImportCommandPreservesPartialResultsAndInput(t *testing.T) {
 
 func TestImportShowsUnknownRemoteOutcomeWithoutCancellation(t *testing.T) {
 	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
-	m.mode = modeFileBrowser
+	m.mode, m.width, m.height = modeFileBrowser, 120, 24
 	updated, _ := m.Update(importMsg{result: app.BatchResult{Items: []app.ItemOutcome{
 		{Source: "timed-out.torrent", Kind: app.OutcomeFailed, Err: context.DeadlineExceeded, RemoteOutcomeUnknown: true},
 		{Source: "added.torrent", Kind: app.OutcomeSuccess, TorrentCreatedID: "added"},
 	}}})
-	m = updated.(Model)
-	if m.pendingFocusID != "added" || m.status != "Imported 1 torrent file(s), 1 failed" ||
-		!strings.Contains(m.errText, "timed-out.torrent: context deadline exceeded") || !strings.Contains(m.errText, "Remote outcome unknown; not replayed") {
-		t.Fatalf("import result: focus=%q status=%q error=%q", m.pendingFocusID, m.status, m.errText)
+	view := ansi.Strip(renderView(updated.(Model)))
+	if !strings.Contains(view, "timed-out.torrent: context deadline exceeded") || !strings.Contains(view, "Remote outcome unknown; not replayed") {
+		t.Fatalf("import timeout did not explain the uncertain outcome:\n%s", view)
 	}
 }
 

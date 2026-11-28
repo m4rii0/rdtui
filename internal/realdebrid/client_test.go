@@ -49,37 +49,35 @@ func TestClientUserSuccess(t *testing.T) {
 	}
 }
 
-func TestParseTimeUsesLocalTimezoneWhenMissingOffset(t *testing.T) {
-	loc := time.FixedZone("TEST", 2*60*60)
-	original := time.Local
-	time.Local = loc
-	t.Cleanup(func() { time.Local = original })
-
-	got := parseTime("2026-05-05T23:23:00")
-	want := time.Date(2026, 5, 5, 23, 23, 0, 0, loc)
-	if !got.Equal(want) || got.Location() != loc {
-		t.Fatalf("parseTime() = %v (%v), want %v (%v)", got, got.Location(), want, loc)
-	}
-}
-
 func TestProviderTimeUsesLocalWallClockPrefix(t *testing.T) {
 	loc := time.FixedZone("TEST", 2*60*60)
 	original := time.Local
 	time.Local = loc
 	t.Cleanup(func() { time.Local = original })
 
-	want := time.Date(2026, 5, 5, 21, 23, 0, 0, loc)
-	for _, input := range []string{
-		"2026-05-05T21:23:00Z", "2026-05-05T21:23:00-07:00",
-		"2026-05-05 21:23:00.123+03:00", "2026-05-05T21:23:00invalid-suffix",
+	for _, tc := range []struct {
+		input string
+		valid bool
+	}{
+		{"2026-05-05T21:23:00", true}, {"2026-05-05T21:23:00Z", true},
+		{"2026-05-05T21:23:00-07:00", true}, {"2026-05-05 21:23:00.123+03:00", true},
+		{"2026-05-05T21:23:00invalid-suffix", true},
+		{"", false}, {"2026-05-05", false}, {"2026-02-30T21:23:00Z", false},
 	} {
-		if got := parseTime(input); got != want {
-			t.Errorf("parseTime(%q) = %v, want %v", input, got, want)
+		client := NewClient("token", "", "", WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			body := `[{"id":"torrent","added":` + strconv.Quote(tc.input) + `}]`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}))
+		list, err := client.ListTorrents(t.Context(), 1)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("list for timestamp %q: %+v, %v", tc.input, list, err)
 		}
-	}
-	for _, input := range []string{"", "2026-05-05", "2026-02-30T21:23:00Z"} {
-		if got := parseTime(input); !got.IsZero() {
-			t.Errorf("parseTime(%q) = %v, want zero", input, got)
+		var want time.Time
+		if tc.valid {
+			want = time.Date(2026, 5, 5, 21, 23, 0, 0, loc)
+		}
+		if got := list[0].Added; got != want {
+			t.Errorf("timestamp %q displayed as %v, want %v", tc.input, got, want)
 		}
 	}
 }
@@ -724,10 +722,12 @@ func TestTorrentPathClosedBeforeUpload(t *testing.T) {
 }
 
 func TestTorrentAndProviderErrorSizeLimits(t *testing.T) {
+	const torrentLimit = 16 << 20 // Published limit for local and remote metadata.
+	const errorLimit = 8 << 10
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/user" {
 			w.WriteHeader(http.StatusBadGateway)
-			_, _ = io.WriteString(w, strings.Repeat("x", maxErrorBytes+1))
+			_, _ = io.WriteString(w, strings.Repeat("x", errorLimit+1))
 			return
 		}
 		if r.URL.Path != "/source" {
@@ -735,7 +735,7 @@ func TestTorrentAndProviderErrorSizeLimits(t *testing.T) {
 			return
 		}
 		chunk := make([]byte, 1<<16)
-		for range maxTorrentBytes / len(chunk) {
+		for range torrentLimit / len(chunk) {
 			_, _ = w.Write(chunk)
 		}
 		_, _ = w.Write([]byte{1})
@@ -746,7 +746,7 @@ func TestTorrentAndProviderErrorSizeLimits(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(path, maxTorrentBytes+1); err != nil {
+	if err := os.Truncate(path, torrentLimit+1); err != nil {
 		t.Fatal(err)
 	}
 	_, fileErr := client.AddTorrentPath(t.Context(), path)
@@ -757,7 +757,7 @@ func TestTorrentAndProviderErrorSizeLimits(t *testing.T) {
 		}
 	}
 	_, err := client.User(t.Context())
-	if detail, ok := errors.AsType[*APIError](err); !ok || detail.StatusCode != http.StatusBadGateway || len(detail.Message) > maxErrorBytes {
+	if detail, ok := errors.AsType[*APIError](err); !ok || detail.StatusCode != http.StatusBadGateway || len(detail.Message) > errorLimit {
 		t.Fatalf("oversized provider error: %v", err)
 	}
 }

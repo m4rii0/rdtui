@@ -260,10 +260,6 @@ func (s *demoBackend) downloadStatusLocked() (models.ManagedDownload, bool, erro
 	return *s.activeDownload, true, nil
 }
 
-func (s *Service) Start(ctx context.Context, url, filename string) (app.DownloadStart, error) {
-	return s.downloads.Start(ctx, url, filename)
-}
-
 func (s *Service) StartPrepared(ctx context.Context, prepared app.PreparedDownload, replace bool) (app.DownloadStart, error) {
 	return s.downloads.StartPrepared(ctx, prepared, replace)
 }

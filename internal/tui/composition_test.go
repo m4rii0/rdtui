@@ -91,16 +91,13 @@ func TestCompositionQueueRejectionIsConsumedBeforeReauthentication(t *testing.T)
 
 	queue.snapshot = snapshot
 	m.torrentService = &bulkFileSelectionTestService{}
-	m = applySessionRefresh(t, m, authMsg{session: &models.AuthSession{User: models.User{Username: "replacement"}}})
+	m = applySessionRefresh(m, authMsg{session: &models.AuthSession{User: models.User{Username: "replacement"}}})
 	if m.mode != modeMain || m.session == nil || m.session.User.Username != "replacement" {
 		t.Fatalf("historical queue rejection invalidated replacement session: mode=%s session=%+v", m.mode, m.session)
 	}
 	if outcome := m.bulk.Snapshot.Items[0].Outcome; outcome == nil || outcome.Kind != app.OutcomeFailed || !errors.Is(outcome.Err, auth.ErrNoValidCredentials) {
 		t.Fatalf("historical failure was erased: %+v", outcome)
 	}
-
-	// Unseen outcomes need the authoritative owner's state; the composed
-	// regression covers both pre-login failures and replacement rejection.
 }
 
 func TestCompositionStaleQueueRejectionIsNotConsumed(t *testing.T) {

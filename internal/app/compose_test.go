@@ -168,7 +168,7 @@ func TestCompositionUsesInjectedDependencies(t *testing.T) {
 	if !errors.Is(links.ClipboardErr, clipboardErr) || len(links.ResolvedURLs) != 1 || links.ResolvedURLs[0] != "https://download.invalid/file.iso" || links.CopiedURLs != 0 {
 		t.Fatalf("desktop dependency lost: %+v", links)
 	}
-	if _, err := a.Downloads.Start(t.Context(), prepared.URL, prepared.Filename); err != nil {
+	if _, err := a.Downloads.StartPrepared(t.Context(), prepared, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Bulk.Start(t.Context(), BulkPlan{}); !errors.Is(err, ErrActiveDownload) {

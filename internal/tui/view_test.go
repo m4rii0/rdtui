@@ -12,27 +12,20 @@ import (
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
-func TestTorrentListWindowKeepsSelectionVisible(t *testing.T) {
-	start, end := listWindow(100, 50, 10)
-	if start > 50 || end <= 50 {
-		t.Fatalf("selection not visible: start=%d end=%d", start, end)
+func TestTorrentListKeepsSelectionVisibleAndFillsViewport(t *testing.T) {
+	var m Model
+	for i := range 20 {
+		m.torrents = append(m.torrents, models.Torrent{Filename: fmt.Sprintf("file-%02d", i)})
 	}
-	if end-start != 10 {
-		t.Fatalf("window size = %d, want 10", end-start)
-	}
-}
-
-func TestTorrentListWindowClampsToStart(t *testing.T) {
-	start, end := listWindow(20, 1, 8)
-	if start != 0 || end != 8 {
-		t.Fatalf("window = (%d,%d), want (0,8)", start, end)
-	}
-}
-
-func TestTorrentListWindowClampsToEnd(t *testing.T) {
-	start, end := listWindow(20, 19, 8)
-	if start != 12 || end != 20 {
-		t.Fatalf("window = (%d,%d), want (12,20)", start, end)
+	for _, selected := range []int{1, 10, 19} {
+		m.selectedIdx = selected
+		view := ansi.Strip(renderTorrentList(m, 100, 11))
+		if !strings.Contains(view, fmt.Sprintf("file-%02d", selected)) || strings.Count(view, "file-") != 8 {
+			t.Fatalf("selection %d not visible in a full eight-row list:\n%s", selected, view)
+		}
+		if selected == 1 && !strings.Contains(view, "file-00") {
+			t.Fatal("scrolled past the first file at the top of the list")
+		}
 	}
 }
 

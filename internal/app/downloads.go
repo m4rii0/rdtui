@@ -96,10 +96,6 @@ func NewDownloadCoordinator(parent context.Context, backend download.Backend, di
 	return c
 }
 
-func (c *DownloadCoordinator) Start(ctx context.Context, url, filename string) (DownloadStart, error) {
-	return c.StartPrepared(ctx, PreparedDownload{URL: url, Filename: filename}, false)
-}
-
 func (c *DownloadCoordinator) StartPrepared(ctx context.Context, prepared PreparedDownload, replace bool) (DownloadStart, error) {
 	if err := ctx.Err(); err != nil {
 		return DownloadStart{}, err
@@ -118,13 +114,6 @@ func (c *DownloadCoordinator) StartPrepared(ctx context.Context, prepared Prepar
 		_, _ = c.Status(ctx, unobserved)
 	}
 	return c.startDownload(ctx, QueueLease{}, prepared, replace)
-}
-
-func (c *DownloadCoordinator) StartQueued(ctx context.Context, lease QueueLease, url, filename string) (DownloadStart, error) {
-	if lease.ID == 0 {
-		return DownloadStart{}, ErrStaleQueue
-	}
-	return c.startDownload(ctx, lease, PreparedDownload{URL: url, Filename: filename}, false)
 }
 
 func (c *DownloadCoordinator) startDownload(ctx context.Context, lease QueueLease, prepared PreparedDownload, replace bool) (DownloadStart, error) {

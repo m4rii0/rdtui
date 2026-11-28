@@ -57,21 +57,7 @@ func TestConcurrentCreateOnlyPublicationHasOneWinner(t *testing.T) {
 	}
 }
 
-type cancelAtPublication struct {
-	context.Context
-	cancel context.CancelFunc
-	checks int
-}
-
-func (c *cancelAtPublication) Err() error {
-	c.checks++
-	if c.checks == 2 {
-		c.cancel()
-	}
-	return c.Context.Err()
-}
-
-func TestPublicationRechecksCancellationBeforeChangingName(t *testing.T) {
+func TestCanceledFilePublicationLeavesDestinationUnchanged(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		replace, existing bool
@@ -96,8 +82,10 @@ func TestPublicationRechecksCancellationBeforeChangingName(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if err := dest.Publish(&cancelAtPublication{Context: ctx, cancel: cancel}); !errors.Is(err, context.Canceled) {
+			cancel()
+			// Exercise the filesystem commit itself, independent of whether its
+			// caller already checked the context before preparing the stage.
+			if err := publishFile(ctx, dest.Path(), final, tc.replace); !errors.Is(err, context.Canceled) {
 				t.Fatalf("publish = %v, want canceled", err)
 			}
 			got, err := os.ReadFile(final)

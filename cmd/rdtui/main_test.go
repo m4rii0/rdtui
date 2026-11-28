@@ -49,7 +49,7 @@ func TestEveryBackendEntryUsesDirectDefault(t *testing.T) {
 	}
 }
 
-func TestCompositionMapsApplicationComponents(t *testing.T) {
+func TestProductionSessionUsesCapturedCredentialsAndEndpoint(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer captured" {
 			t.Errorf("request token: %s", r.Header.Get("Authorization"))
@@ -86,12 +86,15 @@ func TestCompositionMapsApplicationComponents(t *testing.T) {
 		}
 	})
 	deps := applicationDependencies(a)
-	if deps.Runtime != a.Runtime || deps.Auth != a.Auth || deps.Torrents != a.Torrents || deps.Downloads != a.Downloads || deps.Batches != a.Batches || deps.Bulk != a.Bulk || deps.Desktop != a.Desktop || deps.PrepareDownload == nil {
-		t.Fatal("command replaced application dependencies")
+	if deps.Runtime == nil || deps.Downloads == nil || deps.Batches == nil || deps.Bulk == nil || deps.Desktop == nil || deps.PrepareDownload == nil {
+		t.Fatal("production session is missing a TUI dependency")
 	}
 	session, err := deps.Auth.Bootstrap(t.Context())
 	if err != nil || session.User.Username != "composed" || session.Token != "" {
 		t.Fatalf("auth component: %+v %v", session, err)
+	}
+	if snapshot := deps.AuthState.Snapshot(); snapshot != *session {
+		t.Fatalf("TUI auth state did not reflect bootstrap: %+v", snapshot)
 	}
 	torrents, err := deps.Torrents.ListTorrents(t.Context())
 	if err != nil || len(torrents) != 1 || torrents[0].Filename != "composed.iso" {

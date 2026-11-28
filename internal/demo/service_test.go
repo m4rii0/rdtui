@@ -9,14 +9,12 @@ import (
 	"time"
 
 	"github.com/m4rii0/rdtui/internal/app"
-	"github.com/m4rii0/rdtui/internal/tui"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
-func TestDemoSatisfiesFeatureContracts(t *testing.T) {
+func TestDemoPreparedDownloadBlocksBulkAdmission(t *testing.T) {
+	t.Setenv("RDTUI_DEMO_DOWNLOAD_DURATION", "1h")
 	s := NewService(t.Context())
-	deps := tui.Dependencies{Auth: s, Torrents: s, Downloads: s, Desktop: s, Runtime: s.Runtime,
-		Batches: s.NewBatches(), Bulk: s.NewBulkQueue(), PrepareDownload: s.PrepareDownload}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -24,32 +22,29 @@ func TestDemoSatisfiesFeatureContracts(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	session, err := deps.Auth.Bootstrap(t.Context())
+	session, err := s.Bootstrap(t.Context())
 	if err != nil || session.Token != "" {
 		t.Fatalf("display session: %+v %v", session, err)
 	}
-	torrents, err := deps.Torrents.ListTorrents(t.Context())
-	if err != nil || len(torrents) == 0 {
-		t.Fatalf("list: %v %v", torrents, err)
-	}
-	prepared, err := deps.PrepareDownload(t.Context(), models.DownloadTarget{Link: "demo", Label: "file.iso"})
+	prepared, err := s.PrepareDownload(t.Context(), models.DownloadTarget{Link: "demo", Label: "file.iso"})
 	if err != nil || prepared.Filename != "file.iso" {
 		t.Fatalf("prepare: %+v %v", prepared, err)
 	}
-	started, err := deps.Downloads.StartPrepared(t.Context(), prepared, false)
+	started, err := s.StartPrepared(t.Context(), prepared, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, ok := deps.Downloads.Current()
+	current, ok := s.Current()
 	if !ok || current.Ref != started.Snapshot.Ref || current.Download.FilePath != prepared.Path {
 		t.Fatalf("current download did not match the prepared start: %+v", current)
 	}
-	if _, err := deps.Bulk.Start(t.Context(), app.BulkPlan{}); !errors.Is(err, app.ErrActiveDownload) {
+	if _, err := s.NewBulkQueue().Start(t.Context(), app.BulkPlan{}); !errors.Is(err, app.ErrActiveDownload) {
 		t.Fatal(err)
 	}
 }
 
-func TestDemoBulkQueueUsesSharedAdmissionAndRunsWithoutUI(t *testing.T) {
+func TestDemoBulkQueueRunsWithoutUI(t *testing.T) {
+	t.Setenv("RDTUI_DEMO_DOWNLOAD_DURATION", "1ns")
 	s := NewService(t.Context())
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -58,26 +53,7 @@ func TestDemoBulkQueueUsesSharedAdmissionAndRunsWithoutUI(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	s.backend.downloadDuration = time.Hour
-	started, err := s.Start(t.Context(), "single", "single")
-	if err != nil {
-		t.Fatal(err)
-	}
 	q := s.NewBulkQueue()
-	if _, err := q.Start(t.Context(), app.BulkPlan{}); !errors.Is(err, app.ErrActiveDownload) {
-		t.Fatalf("queue reused unrelated single: %v", err)
-	}
-	current, ok := s.Current()
-	if !ok || current.Ref != started.Snapshot.Ref {
-		t.Fatal("missing active transfer")
-	}
-	// Complete the offline backend before retrying admission.
-	s.backend.mu.Lock()
-	s.backend.downloadDuration = time.Nanosecond
-	s.backend.mu.Unlock()
-	if _, err := s.Status(t.Context(), started.Snapshot.Ref); err != nil {
-		t.Fatal(err)
-	}
 	id, err := q.Start(t.Context(), app.BulkPlan{Items: []app.QueueItem{
 		{TorrentID: "a", Target: models.DownloadTarget{Link: "a", Label: "a.iso"}},
 		{TorrentID: "b", Target: models.DownloadTarget{Link: "b", Label: "b.iso"}},
@@ -93,6 +69,9 @@ func TestDemoBulkQueueUsesSharedAdmissionAndRunsWithoutUI(t *testing.T) {
 			t.Fatal(err)
 		}
 		if snapshot.Finished {
+			if len(snapshot.Items) != 2 {
+				t.Fatalf("finished queue has %d outcomes, want 2", len(snapshot.Items))
+			}
 			for _, item := range snapshot.Items {
 				if item.Outcome == nil || item.Outcome.Kind != app.OutcomeSuccess {
 					t.Fatalf("outcome: %+v", item)

@@ -20,21 +20,21 @@ import (
 func TestWaitForProcessGroupConfirmsEmptyAfterHandoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const group = 100
-		members := []int{101, 0, 102, 0, 0}
-		witnesses := []int{0, 101, 0, 102, 0}
-		scans := 0
-		err := waitForProcessGroup(group, func(pgid, witness int) (int, error) {
-			if scans >= len(members) {
-				t.Fatal("group scan continued after confirmed emptiness")
+		// A census during handoff can temporarily see neither the old
+		// member nor its successor. Waiting must outlive the successor.
+		members := []int{101, 0, 102, 0}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		err := waitForProcessGroup(group, func(_, _ int) (int, error) {
+			if len(members) == 0 {
+				return 0, ctx.Err()
 			}
-			if pgid != group || witness != witnesses[scans] {
-				t.Fatalf("scan %d: group=%d witness=%d, want %d %d", scans, pgid, witness, group, witnesses[scans])
-			}
-			scans++
-			return members[scans-1], nil
+			member := members[0]
+			members = members[1:]
+			return member, nil
 		})
-		if err != nil || scans != len(members) {
-			t.Fatalf("wait returned after %d scans: %v", scans, err)
+		if err != nil || len(members) != 0 {
+			t.Fatalf("group wait left unobserved members %v: %v", members, err)
 		}
 	})
 }

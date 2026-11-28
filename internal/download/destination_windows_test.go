@@ -10,27 +10,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestWindowsPublicationPath(t *testing.T) {
-	longName := strings.Repeat(`dir\`, 72) + "file"
-	for _, tc := range []struct{ name, input, want string }{
-		{"drive", `C:\` + longName, `\\?\C:\` + longName},
-		{"UNC", `\\server\share\` + longName, `\\?\UNC\server\share\` + longName},
-		{"extended drive", `\\?\C:\` + longName, `\\?\C:\` + longName},
-		{"extended UNC", `\\?\UNC\server\share\` + longName, `\\?\UNC\server\share\` + longName},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := windowsPublicationPath(tc.input)
-			if err != nil || got != tc.want {
-				t.Fatalf("path = %q, %v; want %q", got, err, tc.want)
-			}
-		})
-	}
-}
-
 func TestWindowsPublishesToLongPath(t *testing.T) {
 	t.Run("drive", func(t *testing.T) { checkWindowsLongPublication(t, t.TempDir()) })
+	t.Run("extended drive", func(t *testing.T) { checkWindowsLongPublication(t, `\\?\`+t.TempDir()) })
 	t.Run("UNC", func(t *testing.T) {
 		checkWindowsLongPublication(t, windowsTestUNCDir(t, "RDTUI_TEST_UNC_DIR"))
+	})
+	t.Run("extended UNC", func(t *testing.T) {
+		root := windowsTestUNCDir(t, "RDTUI_TEST_UNC_DIR")
+		checkWindowsLongPublication(t, `\\?\UNC\`+strings.TrimPrefix(root, `\\`))
 	})
 }
 
@@ -100,9 +88,6 @@ func checkWindowsLongPublication(t *testing.T, root string) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dest := stageWindowsTestPayload(t, final, tc.name, tc.replace)
-			if !strings.HasPrefix(dest.Path(), `\\?\`) {
-				t.Fatalf("staged path is not extended: %q", dest.Path())
-			}
 			if err := dest.Publish(t.Context()); err != nil {
 				t.Fatal(err)
 			}

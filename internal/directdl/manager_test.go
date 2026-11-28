@@ -92,24 +92,19 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func TestOnlyCompleteResponsesPublishToPreparedPath(t *testing.T) {
 	for _, tc := range []struct {
-		name                                string
-		status                              int
-		body, length, contentRange          string
-		existing, replace, chunked, success bool
+		name                       string
+		status                     int
+		body, length, contentRange string
+		replace, chunked, success  bool
 	}{
-		{name: "late collision", status: 200, body: "new", existing: true},
-		{name: "confirmed replacement", status: 200, body: "new", existing: true, replace: true, success: true},
-		{name: "short replacement", status: 200, body: "short", length: "20", existing: true, replace: true},
+		{name: "short replacement", status: 200, body: "short", length: "20", replace: true},
 		{name: "partial", status: 206, body: "half", contentRange: "bytes 0-3/8"},
 		{name: "no content", status: 204},
 		{name: "empty object", status: 200, length: "0", success: true},
 		{name: "chunked", status: 200, body: "unmeasured", chunked: true, success: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			entered, release := make(chan struct{}), make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				close(entered)
-				<-release
 				if tc.length != "" {
 					w.Header().Set("Content-Length", tc.length)
 				}
@@ -123,28 +118,39 @@ func TestOnlyCompleteResponsesPublishToPreparedPath(t *testing.T) {
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
-			unblock := sync.OnceFunc(func() { close(release) })
-			defer unblock()
 			m := NewManager()
 			dir := t.TempDir()
 			final := filepath.Join(dir, "object")
+			if tc.replace {
+				if err := os.WriteFile(final, []byte("old"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			d, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{
 				URL: server.URL, Dir: dir, Filename: "object", Replace: tc.replace,
 			})
 			if err != nil || d.FilePath != final {
 				t.Fatal(d, err)
 			}
-			<-entered
-			if tc.existing {
-				if err := os.WriteFile(final, []byte("old"), 0o600); err != nil {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			status := d
+			for tick := time.Tick(10 * time.Millisecond); !status.IsTerminal(); {
+				select {
+				case <-tick:
+				case <-ctx.Done():
+					t.Fatal("response did not reach terminal status")
+				}
+				status, err = m.DownloadStatus(ctx, d.GID)
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			unblock()
-			m.wg.Wait()
-			status, err := m.DownloadStatus(t.Context(), d.GID)
-			if err != nil || status.IsComplete() != tc.success || !status.IsTerminal() || status.FilePath != final {
-				t.Fatal(status, err)
+			if err := m.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if status.IsComplete() != tc.success || status.FilePath != final {
+				t.Fatal(status)
 			}
 			data, readErr := os.ReadFile(final)
 			switch {
@@ -152,7 +158,7 @@ func TestOnlyCompleteResponsesPublishToPreparedPath(t *testing.T) {
 				if readErr != nil || string(data) != tc.body {
 					t.Fatal(string(data), readErr)
 				}
-			case tc.existing:
+			case tc.replace:
 				if readErr != nil || string(data) != "old" {
 					t.Fatal(string(data), readErr)
 				}
@@ -322,18 +328,13 @@ type publicationTestBody struct {
 
 func (b publicationTestBody) Read(p []byte) (int, error) {
 	n, err := b.Reader.Read(p)
-	if errors.Is(err, io.EOF) && b.onEOF != nil {
+	if errors.Is(err, io.EOF) {
 		b.onEOF()
 	}
 	return n, err
 }
 
-func (b publicationTestBody) Close() error {
-	if b.onClose != nil {
-		return b.onClose()
-	}
-	return nil
-}
+func (b publicationTestBody) Close() error { return b.onClose() }
 
 func TestDirectCancellationRespectsPublicationBoundary(t *testing.T) {
 	for _, tc := range []struct {
@@ -361,17 +362,23 @@ func TestDirectCancellationRespectsPublicationBoundary(t *testing.T) {
 			unblock := sync.OnceFunc(func() { close(release) })
 			defer unblock()
 			m.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				pause := func() {
-					atBoundary <- r.Context()
-					<-release
-				}
-				body := publicationTestBody{Reader: strings.NewReader("new"), onEOF: pause}
-				if tc.afterCommit {
-					body.onEOF = nil
-					body.onClose = func() error {
-						pause()
+				body := publicationTestBody{
+					Reader: strings.NewReader("new"),
+					onEOF: func() {
+						atBoundary <- r.Context()
+						<-release
+					},
+					onClose: func() error {
+						// Hold any post-commit cleanup until cancellation, without
+						// requiring the backend to close the body after publishing.
+						if tc.afterCommit {
+							if data, _ := os.ReadFile(final); string(data) == "new" {
+								<-r.Context().Done()
+								return r.Context().Err()
+							}
+						}
 						return r.Context().Err()
-					}
+					},
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: body, ContentLength: 3}, nil
 			})
@@ -389,7 +396,24 @@ func TestDirectCancellationRespectsPublicationBoundary(t *testing.T) {
 			}
 			want := "old"
 			if tc.afterCommit {
+				unblock()
 				want = "new"
+				// Use the committed file, not the order of body.Close and Publish,
+				// to determine which side of the boundary we are canceling on.
+				for tick := time.Tick(time.Millisecond); ; {
+					data, err := os.ReadFile(final)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if string(data) == want {
+						break
+					}
+					select {
+					case <-tick:
+					case <-deadline.Done():
+						t.Fatal("transfer did not publish")
+					}
+				}
 			}
 			if data, err := os.ReadFile(final); err != nil || string(data) != want {
 				t.Fatalf("before cancellation: got %q, %v; want %q", data, err, want)

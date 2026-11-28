@@ -39,7 +39,7 @@ func TestStartReopensActiveWithoutWaitingForObservation(t *testing.T) {
 				}
 				results := make(chan startResult, 1)
 				go func() {
-					started, err := c.StartQueued(t.Context(), lease, "queued", "queued")
+					started, err := c.startDownload(t.Context(), lease, PreparedDownload{URL: "queued", Filename: "queued"}, false)
 					results <- startResult{started, err}
 				}()
 				call := receive(t, b.starts)
@@ -108,10 +108,10 @@ func TestQueueLeaseIdentityRejectsForeignControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	foreign := QueueLease{ID: lease.ID + 1}
+	if _, err := c.startDownload(t.Context(), foreign, PreparedDownload{URL: "foreign"}, false); !errors.Is(err, ErrStaleQueue) {
+		t.Fatal(err)
+	}
 	for _, bad := range []QueueLease{{}, foreign} {
-		if _, err := c.StartQueued(t.Context(), bad, "foreign", ""); !errors.Is(err, ErrStaleQueue) {
-			t.Fatal(err)
-		}
 		if err := c.CancelQueued(t.Context(), bad, DownloadRef{}); !errors.Is(err, ErrStaleQueue) {
 			t.Fatal(err)
 		}
@@ -120,7 +120,10 @@ func TestQueueLeaseIdentityRejectsForeignControl(t *testing.T) {
 		}
 	}
 	results := make(chan startResult, 1)
-	go func() { s, e := c.StartQueued(t.Context(), lease, "url", "file"); results <- startResult{s, e} }()
+	go func() {
+		s, e := c.startDownload(t.Context(), lease, PreparedDownload{URL: "url", Filename: "file"}, false)
+		results <- startResult{s, e}
+	}()
 	call := receive(t, b.starts)
 	if _, err := c.AcquireQueue(t.Context()); !errors.Is(err, ErrQueueActive) {
 		t.Fatal(err)
@@ -166,7 +169,10 @@ func TestQueueOldReferenceCannotCancelNextAdmission(t *testing.T) {
 	}
 	start := func() <-chan startResult {
 		results := make(chan startResult, 1)
-		go func() { s, e := c.StartQueued(t.Context(), lease, "url", "file"); results <- startResult{s, e} }()
+		go func() {
+			s, e := c.startDownload(t.Context(), lease, PreparedDownload{URL: "url", Filename: "file"}, false)
+			results <- startResult{s, e}
+		}()
 		return results
 	}
 	results := start()
@@ -297,7 +303,7 @@ type startResult struct {
 func asyncStart(c *DownloadCoordinator, ctx context.Context) <-chan startResult {
 	results := make(chan startResult, 1)
 	go func() {
-		start, err := c.Start(ctx, "https://example.com/file.zip", "")
+		start, err := c.StartPrepared(ctx, PreparedDownload{URL: "https://example.com/file.zip"}, false)
 		results <- startResult{start, err}
 	}()
 	return results
@@ -400,7 +406,7 @@ func TestStatusFailureDoesNotReleaseActiveSlot(t *testing.T) {
 	if current != snapshot {
 		t.Fatalf("failure changed snapshot: %+v", current)
 	}
-	reused, err := c.Start(t.Context(), "https://example.com/other", "other")
+	reused, err := c.StartPrepared(t.Context(), PreparedDownload{URL: "https://example.com/other", Filename: "other"}, false)
 	if err != nil || !reused.Reused || reused.Snapshot.Ref != snapshot.Ref || b.startCalls.Load() != 1 {
 		t.Fatalf("transient failure admitted another transfer: %+v, %v", reused, err)
 	}
@@ -486,7 +492,7 @@ func TestCoordinatorCloseDuringStart(t *testing.T) {
 	if _, ok := c.Current(); ok {
 		t.Fatal("closed reservation published")
 	}
-	if _, err := c.Start(t.Context(), "ignored", "ignored"); !errors.Is(err, download.ErrClosed) {
+	if _, err := c.StartPrepared(t.Context(), PreparedDownload{URL: "ignored"}, false); !errors.Is(err, download.ErrClosed) {
 		t.Fatalf("admission after close: %v", err)
 	}
 }
@@ -501,7 +507,7 @@ func TestUncertainStartRequiresRestart(t *testing.T) {
 		t.Fatalf("uncertain result = %+v", r)
 	}
 	receive(t, b.shutdown)
-	if _, err := c.Start(t.Context(), "ignored", "ignored"); !errors.Is(err, download.ErrUncertainStart) {
+	if _, err := c.StartPrepared(t.Context(), PreparedDownload{URL: "ignored"}, false); !errors.Is(err, download.ErrUncertainStart) {
 		t.Fatalf("uncertainty not retained: %v", err)
 	}
 	if b.startCalls.Load() != 1 {

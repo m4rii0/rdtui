@@ -169,7 +169,7 @@ func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
 	if !errors.Is(loser.err, auth.ErrSessionReplaced) || loser.session != nil {
 		t.Fatalf("late login did not report replacement: %+v", loser)
 	}
-	m = applySessionRefresh(t, m, loser)
+	m = applySessionRefresh(m, loser)
 	if m.mode != modeMain || !m.bulk.isFinished() || m.session == nil || m.session.User.Username != "winner" {
 		t.Fatal("unseen historical rejection invalidated replacement session")
 	}
@@ -193,21 +193,21 @@ func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
 	}
 }
 
-// Deliver both immediate reads triggered by login, leaving future polling ticks
-// and detail requests for the event loop.
-func applySessionRefresh(t *testing.T, m Model, login tea.Msg) Model {
-	t.Helper()
+// Deliver the immediate login commands, leaving future polling ticks to the event loop.
+func applySessionRefresh(m Model, login tea.Msg) Model {
 	updated, cmd := m.Update(login)
 	m = updated.(Model)
 	if cmd == nil {
-		t.Fatal("login did not refresh")
+		return m
 	}
-	batch, ok := cmd().(tea.BatchMsg)
-	if !ok || len(batch) != 2 {
-		t.Fatal("expected a list refresh and active work observation")
-	}
-	for _, read := range batch {
-		updated, _ = m.Update(read())
+	switch msg := cmd().(type) {
+	case tea.BatchMsg:
+		for _, read := range msg {
+			updated, _ = m.Update(read())
+			m = updated.(Model)
+		}
+	default:
+		updated, _ = m.Update(msg)
 		m = updated.(Model)
 	}
 	return m

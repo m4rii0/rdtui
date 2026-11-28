@@ -38,7 +38,6 @@ type rpcClient interface {
 	TellStatus(string, ...string) (arigo.Status, error)
 	ForceRemove(string) error
 	GetVersion() (arigo.VersionInfo, error)
-	Shutdown() error
 	Close() error
 }
 
@@ -901,10 +900,6 @@ func (r *rpcAdapter) ForceRemove(gid string) error { return r.client.ForceRemove
 
 func (r *rpcAdapter) GetVersion() (arigo.VersionInfo, error) {
 	return r.client.GetVersion()
-}
-
-func (r *rpcAdapter) Shutdown() error {
-	return r.client.Shutdown()
 }
 
 func (r *rpcAdapter) Close() error {

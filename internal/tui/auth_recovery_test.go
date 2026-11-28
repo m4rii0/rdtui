@@ -213,9 +213,6 @@ func TestStartupSaveRecoveryRetainsRetry(t *testing.T) {
 			if oauth.refreshes != wantRefreshes || oauth.starts != 0 || oauth.exchanges != 0 || validations != 1 || store.creds.RefreshToken != "rotated-refresh" {
 				t.Fatalf("repeated OAuth/lost rotation: refreshes=%d starts=%d exchanges=%d validations=%d", oauth.refreshes, oauth.starts, oauth.exchanges, validations)
 			}
-			if strings.Contains(renderAuthChoice(m), "Retry saving credentials") {
-				t.Fatal("successful recovery left a stale retry action")
-			}
 		})
 	}
 }

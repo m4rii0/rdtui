@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -404,7 +405,7 @@ func TestPollingSchedulesAfterCompletion(t *testing.T) {
 	}
 }
 
-func TestDevicePollsUseNewIdentity(t *testing.T) {
+func TestLateDevicePollDoesNotRestartPolling(t *testing.T) {
 	s := &asyncService{resultErr: realdebrid.ErrAuthorizationPending}
 	m := NewModel(asyncDependencies(t, s))
 	m.mode = modeDeviceAuth
@@ -420,13 +421,17 @@ func TestDevicePollsUseNewIdentity(t *testing.T) {
 	if tick == nil {
 		t.Fatal("pending device poll did not schedule another poll")
 	}
-	updated, _ = m.Update(tick())
+	updated, second := m.Update(tick())
 	m = updated.(Model)
-	m.errText = "current error"
 	updated, cmd := m.Update(old)
 	m = updated.(Model)
-	if cmd != nil || m.errText != "current error" || !m.auth.InFlight {
-		t.Fatal("old device poll was accepted during new request")
+	if cmd != nil {
+		t.Fatal("old device poll scheduled another request")
+	}
+	s.resultErr = errors.New("device authorization denied")
+	updated, _ = m.Update(second())
+	if !strings.Contains(renderView(updated.(Model)), "Device authentication failed") {
+		t.Fatal("the current device poll result was lost")
 	}
 }
 
@@ -470,42 +475,22 @@ func TestNewTargetPickerCancelsPreviousSetup(t *testing.T) {
 	}
 }
 
-func TestQueueObservationsSurviveNavigation(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		status  app.QueueItemStatus
-		outcome app.OutcomeKind
-		row     bulkFileStatus
-	}{
-		{"resolving", app.QueueItemResolving, "", bulkFileActive},
-		{"active download", app.QueueItemActive, "", bulkFileActive},
-		{"failed", app.QueueItemTerminal, app.OutcomeFailed, bulkFileFailed},
-		{"completed", app.QueueItemTerminal, app.OutcomeSuccess, bulkFileSuccess},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m, s := observedQueue(t)
-			updated, _ := m.handleShortcutAction(actionBack)
-			m = updated.(Model)
-			updated, _ = m.handleShortcutAction(actionOpenImport)
-			m = updated.(Model)
-			s.snapshot.Items[0].Status = tc.status
-			if tc.outcome != "" {
-				s.snapshot.Items[0].Outcome = &app.ItemOutcome{TorrentID: "a", Kind: tc.outcome}
-			}
-			if tc.status == app.QueueItemActive {
-				s.snapshot.Download = &app.DownloadSnapshot{Ref: app.DownloadRef{Generation: 8, GID: "a"}, Download: models.ManagedDownload{GID: "a", Status: models.ManagedDownloadStatusActive}}
-			}
-			m, next := updateQueue(m, s.snapshot)
-			if m.mode != modeFileBrowser || m.returnMode != modeMain {
-				t.Fatalf("queue result displaced browser navigation: mode=%s return=%s", m.mode, m.returnMode)
-			}
-			if next == nil || m.bulk.Current != 0 || m.bulk.Items[0].Status != tc.row {
-				t.Fatalf("queue observation was not applied: current=%d items=%+v", m.bulk.Current, m.bulk.Items)
-			}
-			if tc.status == app.QueueItemActive && (m.download == nil || m.downloadRef != s.snapshot.Download.Ref) {
-				t.Fatal("active download was not installed")
-			}
-		})
+func TestQueueProgressAvailableAfterClosingFileBrowser(t *testing.T) {
+	m, s := observedQueue(t)
+	m.width, m.height = 120, 30
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	updated, _ := m.handleShortcutAction(actionOpenImport)
+	s.snapshot.Download = &app.DownloadSnapshot{Ref: app.DownloadRef{Generation: 8, GID: "a"}, Download: models.ManagedDownload{
+		Status: models.ManagedDownloadStatusActive, CompletedLength: 67, TotalLength: 100,
+	}}
+	m, _ = updateQueue(updated.(Model), s.snapshot)
+	if m.mode != modeFileBrowser {
+		t.Fatal("queue progress displaced the file browser")
+	}
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	m, _ = uxRune(m, 'a')
+	if view := renderView(m); m.mode != modeBulkDownload || !strings.Contains(view, "67.0%") {
+		t.Fatalf("returning to the queue lost background progress:\n%s", view)
 	}
 }
 

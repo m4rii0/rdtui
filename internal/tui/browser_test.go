@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -82,24 +83,26 @@ func TestBrowserCompletesDirectorySymlinkFromListedSnapshot(t *testing.T) {
 	read := m.browser.readDirCmd()
 	updated, _ := m.Update(read())
 	m = updated.(Model)
-	if entries := m.browser.Entries; len(entries) != 2 || entries[1].Path != link || !entries[1].IsDir {
-		t.Fatalf("symlink missing from directory list: %+v", entries)
+	if view := m.browser.view(100, 20); !strings.Contains(view, "Linked/") {
+		t.Fatalf("symlink missing from directory list: %s", view)
 	}
 	m, _ = uxRune(m, '/')
 	m, _ = uxRune(m, 'l')
-	if entries := m.browser.editCompletions; len(entries) != 1 || entries[0].Path != link || !entries[0].IsDir {
-		t.Fatalf("symlink missing from prefix matches: %+v", entries)
+	if view := m.browser.view(100, 20); !strings.Contains(view, "Linked/") {
+		t.Fatalf("symlink missing from prefix matches: %s", view)
 	}
 	m, read = uxPress(m, tea.KeyPressMsg{Code: tea.KeyTab})
-	if read == nil || len(m.browser.editCompletions) != 0 {
+	if read == nil {
 		t.Fatal("completing a directory did not request its entries asynchronously")
 	}
 	if err := os.WriteFile(filepath.Join(target, "late.torrent"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	updated, _ = m.Update(read())
-	if entries := updated.(Model).browser.editCompletions; len(entries) != 1 || entries[0].Name != "late.torrent" {
-		t.Fatalf("completion used entries from before the read command: %+v", entries)
+	m, _ = uxPress(updated.(Model), tea.KeyPressMsg{Code: tea.KeyTab})
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := browserImportablePaths(m.browser); !slices.Equal(got, []string{filepath.Join(link, "late.torrent")}) {
+		t.Fatalf("selected paths through symlink: %v", got)
 	}
 }
 
@@ -114,12 +117,13 @@ func TestBrowserOlderReadCannotHideNewEntries(t *testing.T) {
 	m, newer := uxRune(m, 'H')
 	updated, _ := m.Update(newer())
 	updated, _ = updated.(Model).Update(older)
-	m, _ = uxRune(updated.(Model), '/')
-	if entries := m.browser.Entries; len(entries) != 2 || entries[1].Name != ".hidden.torrent" {
-		t.Fatalf("older result replaced the latest list: %+v", entries)
+	m = updated.(Model)
+	if view := m.browser.view(100, 20); !strings.Contains(view, ".hidden.torrent") {
+		t.Fatalf("older result hid the new entry: %s", view)
 	}
-	if entries := m.browser.editCompletions; len(entries) != 1 || entries[0].Name != ".hidden.torrent" {
-		t.Fatalf("older result replaced the latest completions: %+v", entries)
+	m, _ = uxRune(m, '/')
+	if view := m.browser.view(100, 20); !strings.Contains(view, ".hidden.torrent") {
+		t.Fatalf("older result hid the new completion: %s", view)
 	}
 }
 
@@ -132,8 +136,8 @@ func TestBrowserRereadIgnoresOlderResultWithSameOptions(t *testing.T) {
 	}
 	b.handleReadDir(b.readDirCmd()().(browserReadDirMsg))
 	b.handleReadDir(old)
-	if len(b.Entries) != 2 || b.Entries[1].Name != "new.torrent" {
-		t.Fatalf("stale result superseded a reread: %+v", b.Entries)
+	if view := b.view(100, 20); !strings.Contains(view, "new.torrent") {
+		t.Fatalf("stale result superseded a reread: %s", view)
 	}
 }
 
@@ -199,11 +203,7 @@ func TestBrowserPathConfirmationRetriesFailedRead(t *testing.T) {
 	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
 	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
 	m, read := uxRune(m, '/')
-	failed := read().(browserReadDirMsg)
-	if failed.err == nil {
-		t.Fatal("fixture unexpectedly read the missing directory")
-	}
-	updated, _ := m.Update(failed)
+	updated, _ := m.Update(read())
 	m = updated.(Model)
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -264,9 +264,9 @@ func TestBrowserClipboardReplyIsScopedToPathEdit(t *testing.T) {
 	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
 	m, _ = uxRune(m, '/')
 	before := m.browser.pathInput.Value()
-	updated, cmd := m.Update(delayed)
+	updated, _ := m.Update(delayed)
 	m = updated.(Model)
-	if cmd != nil || m.browser.pathInput.Value() != before {
+	if m.browser.pathInput.Value() != before {
 		t.Fatalf("old clipboard result changed the next edit: %q", m.browser.pathInput.Value())
 	}
 	updated, _ = m.Update(browserEditInputMsg{session: m.browser.editSession, msg: tea.PasteMsg{Content: "current.torrent"}})

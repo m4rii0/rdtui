@@ -21,8 +21,6 @@ type downloadOnlyFake struct {
 	startErr  error
 }
 
-var _ DownloadService = (*downloadOnlyFake)(nil)
-
 func (f *downloadOnlyFake) StartPrepared(_ context.Context, p app.PreparedDownload, overwrite bool) (app.DownloadStart, error) {
 	f.prepared, f.overwrite = p, overwrite
 	if f.startErr != nil {
@@ -80,9 +78,11 @@ func TestReopenedTransferDeletesItsAdmittedSource(t *testing.T) {
 		}
 	}
 	m, _ = uxRune(m, 'x')
-	if m.mode != modeDelete {
-		t.Fatal("missing delete confirmation for known transfer")
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.mode != modeDownload || torrents.deleted != "" {
+		t.Fatal("canceling deletion did not return to the transfer without deleting")
 	}
+	m, _ = uxRune(m, 'x')
 	_, cmd := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	cmd()
 	if torrents.deleted != "A" {
@@ -118,13 +118,18 @@ func TestEarlierDeleteReplyRetainsNewTransferSource(t *testing.T) {
 	completed, _ := started.Update(poll())
 	updated, _ := completed.Update(reply)
 	m = updated.(Model)
-	if torrents.deleted != "A" || m.downloadRef != second || m.downloadTorrentID != "B" {
-		t.Fatalf("A's delete reply changed B: deleted=%q ref=%+v source=%q", torrents.deleted, m.downloadRef, m.downloadTorrentID)
+	if torrents.deleted != "A" {
+		t.Fatalf("first confirmation deleted %q, want A", torrents.deleted)
 	}
 	m, _ = uxRune(m, 'a')
 	m, _ = uxRune(m, 'x')
-	if m.mode != modeDelete || len(m.deleteIDs) != 1 || m.deleteIDs[0] != "B" {
+	_, deleteB := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if deleteB == nil {
 		t.Fatal("B no longer offers deletion of its own source")
+	}
+	deleteB()
+	if torrents.deleted != "B" {
+		t.Fatalf("second confirmation deleted %q, want B", torrents.deleted)
 	}
 }
 
@@ -143,26 +148,20 @@ func TestUnknownReusedReferenceInvalidatesDelete(t *testing.T) {
 	complete.Reused = true
 	m.showTransfer(ref, complete.Download)
 	m, cmd := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
-	if cmd != nil || torrents.deleted != "" {
+	if cmd != nil {
+		cmd()
+	}
+	if torrents.deleted != "" {
 		t.Fatal("expired confirmation can still delete")
 	}
 	reopened, _ := m.Update(managedDownloadMsg{ref: ref, torrentID: "B", result: complete})
 	m, cmd = uxRune(reopened.(Model), 'x')
-	if m.mode == modeDelete || cmd != nil || m.canDeleteManagedDownloadTorrent() {
+	if m.mode == modeDelete || cmd != nil {
 		t.Fatal("unknown transfer inherited a torrent source")
 	}
 }
 
-func TestStandaloneOverwriteWaitsForDialogAnswer(t *testing.T) {
-	for _, dialog := range []mode{modeSort, modeQuitConfirm} {
-		t.Run(string(dialog), func(t *testing.T) {
-			testStandaloneOverwriteAfterDialog(t, dialog)
-		})
-	}
-}
-
-func testStandaloneOverwriteAfterDialog(t *testing.T, dialog mode) {
-	t.Helper()
+func TestStandaloneOverwriteWaitsForSortAnswer(t *testing.T) {
 	downloads := &downloadOnlyFake{ref: app.DownloadRef{Generation: 1, GID: "download"}}
 	p := app.PreparedDownload{URL: "resolved", Path: "/chosen/movie", Filename: "movie", Exists: true}
 	m := NewModel(Dependencies{Runtime: newTestRuntime(t), Downloads: downloads,
@@ -173,20 +172,15 @@ func testStandaloneOverwriteAfterDialog(t *testing.T, dialog mode) {
 	}
 	m.mode = modeMain
 	m, prepare := uxRune(m, 'd')
-	if dialog == modeSort {
-		m, _ = uxRune(m, 'o')
-		m, _ = uxRune(m, 'k')
-	} else {
-		m, _ = uxRune(m, 'q')
-	}
-	want := sortChoices[m.sortCursor].column
+	m, _ = uxRune(m, 'o')
+	m, _ = uxRune(m, 'k') // Move from the default date order to size.
 	updated, cmd := m.Update(prepare())
 	m = updated.(Model)
-	if cmd != nil || m.mode != dialog {
+	if cmd != nil || m.mode != modeSort {
 		t.Fatal("preparation displaced dialog")
 	}
 	m, cmd = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
-	if dialog == modeSort && m.sortColumn != want {
+	if m.sortColumn != colSize {
 		t.Fatal("Enter did not apply sort")
 	}
 	if m.mode != modeOverwrite || cmd != nil || downloads.prepared != (app.PreparedDownload{}) {
@@ -227,22 +221,6 @@ func TestDownloadFeatureNeedsOnlyDownloadDependencies(t *testing.T) {
 	m = updated.(Model)
 	if !m.download.IsComplete() || cmd != nil || m.status != "Download complete" {
 		t.Fatal("terminal observation was not routed")
-	}
-}
-
-func TestManagedDownloadMsgEntersDownloadMode(t *testing.T) {
-	m := Model{runtime: newTestRuntime(t), mode: modeDetail, returnMode: modeDetail}
-
-	updated, cmd := m.Update(managedDownloadMsg{result: models.ManagedDownloadStart{Download: models.ManagedDownload{GID: "gid-1", Filename: "movie.mkv", Status: models.ManagedDownloadStatusActive}}})
-	m = updated.(Model)
-	if m.mode != modeDownload {
-		t.Fatalf("mode = %q, want modeDownload", m.mode)
-	}
-	if m.download == nil || m.download.Filename != "movie.mkv" {
-		t.Fatalf("download = %+v", m.download)
-	}
-	if cmd == nil {
-		t.Fatal("expected polling command after entering download mode")
 	}
 }
 

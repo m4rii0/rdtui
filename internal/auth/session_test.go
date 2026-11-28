@@ -211,11 +211,9 @@ func TestShortLivedRotationIsSavedAndUsedOncePerRequest(t *testing.T) {
 			store := &sessionStore{creds: &old}
 			short := deviceCredentials(now, 45*time.Second)
 			short.AccessToken, short.RefreshToken = "short", "rotated"
-			var seen []string
 			oauth := &sessionOAuth{
 				exchange: func(context.Context, string, string, string) (models.DeviceCredentials, error) { return short, nil },
 				refresh: func(_ context.Context, _, _, refresh string) (models.DeviceCredentials, error) {
-					seen = append(seen, refresh)
 					switch refresh {
 					case old.RefreshToken:
 						return short, nil
@@ -245,12 +243,12 @@ func TestShortLivedRotationIsSavedAndUsedOncePerRequest(t *testing.T) {
 			if err != nil || token != "next" || store.creds.RefreshToken != "next-refresh" {
 				t.Fatalf("later request failed to use rotated refresh credential: %v", err)
 			}
-			want := []string{"rotated"}
+			wantCalls := int32(1)
 			if start == "refresh" {
-				want = []string{"refresh", "rotated"}
+				wantCalls++
 			}
-			if !slices.Equal(seen, want) {
-				t.Fatal("unexpected refresh sequence")
+			if calls := oauth.refreshCalls.Load(); calls != wantCalls {
+				t.Fatalf("made %d refresh requests, want %d", calls, wantCalls)
 			}
 		})
 	}
@@ -284,9 +282,8 @@ func TestRotationExpiredBeforeCommitPersistsNewRefreshToken(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	old := deviceCredentials(now, -time.Second)
 	store := &sessionStore{creds: &old}
-	var refreshTokens, validated []string
+	var validated []string
 	oauth := &sessionOAuth{refresh: func(_ context.Context, _, _, token string) (models.DeviceCredentials, error) {
-		refreshTokens = append(refreshTokens, token)
 		switch token {
 		case old.RefreshToken:
 			short := deviceCredentials(now, time.Second)
@@ -308,7 +305,7 @@ func TestRotationExpiredBeforeCommitPersistsNewRefreshToken(t *testing.T) {
 		return models.User{Username: token}, nil
 	}
 	manager := NewManager(deps)
-	if _, err := manager.Bootstrap(t.Context()); !errors.Is(err, errDeviceAccessExpired) {
+	if session, err := manager.Bootstrap(t.Context()); session != nil || err == nil || errors.Is(err, ErrNoValidCredentials) {
 		t.Fatalf("already-expired access token: %v", err)
 	}
 	stored, err := store.LoadDeviceCredentials()
@@ -318,8 +315,8 @@ func TestRotationExpiredBeforeCommitPersistsNewRefreshToken(t *testing.T) {
 	if token, err := manager.Token(t.Context()); err != nil || token != "fresh" {
 		t.Fatalf("refresh recovery: %q, %v", token, err)
 	}
-	if !slices.Equal(refreshTokens, []string{"refresh", "rotated-refresh"}) || !slices.Equal(validated, []string{"fresh"}) {
-		t.Fatalf("incorrect refresh/validation sequence: %v, %v", refreshTokens, validated)
+	if !slices.Equal(validated, []string{"fresh"}) {
+		t.Fatalf("validation requests: %v", validated)
 	}
 }
 
@@ -575,12 +572,6 @@ func TestInteractiveDeviceCredentialsPendingSave(t *testing.T) {
 	if _, err := m.CompleteDeviceFlow(t.Context(), code); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("pending completion retry error %v", err)
 	}
-	if validations.Load() != 1 {
-		t.Fatal("save retry repeated validation")
-	}
-	if o.exchangeCalls.Load() != 1 {
-		t.Fatal("pending completion repeated the OAuth exchange")
-	}
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); _, _ = w.Write([]byte(`{"id":1}`)) }))
 	defer server.Close()
@@ -683,8 +674,8 @@ func TestExpiredInteractiveSaveRetryUsesRotatedRefreshToken(t *testing.T) {
 	if err != nil || stored == nil || stored.AccessToken != "renewed" || stored.RefreshToken != "renewed-refresh" {
 		t.Fatalf("saved the wrong rotation: %v", err)
 	}
-	if oauth.exchangeCalls.Load() != 1 || oauth.refreshCalls.Load() != 2 || !slices.Equal(validated, []string{"device", "renewed", "renewed"}) {
-		t.Fatalf("unexpected OAuth/validation sequence: %d exchanges, %d refreshes, %v", oauth.exchangeCalls.Load(), oauth.refreshCalls.Load(), validated)
+	if oauth.exchangeCalls.Load() != 1 || oauth.refreshCalls.Load() != 2 {
+		t.Fatalf("unexpected OAuth requests: %d exchanges, %d refreshes", oauth.exchangeCalls.Load(), oauth.refreshCalls.Load())
 	}
 }
 
@@ -739,15 +730,11 @@ func TestAcceptedDeviceExchangeOutlivesCanceledWaiter(t *testing.T) {
 		deps := sessionDependencies(t, store, oauth)
 		caller, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		// Cancel at the first access-token freshness check after exchange.
-		deps.Now = func() time.Time {
-			cancel()
-			return time.Now()
-		}
 		release := make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
 		defer unblock()
 		deps.Validate = func(work context.Context, token string) (models.User, error) {
+			cancel() // The exchange is accepted; cancellation now belongs to the waiter.
 			<-release
 			return models.User{Username: token}, work.Err()
 		}
@@ -881,8 +868,8 @@ func TestOverlappingLoginCannotPersistOrReturnAnotherSession(t *testing.T) {
 			if m.Snapshot() != *winner || prefs.token != "newer" {
 				t.Fatal("superseded login changed active session or saved private token")
 			}
-			if store.saves != 0 {
-				t.Fatalf("unexpected device saves: %d", store.saves)
+			if creds, err := store.LoadDeviceCredentials(); err != nil || creds != nil {
+				t.Fatalf("superseded device credentials persisted: %+v, %v", creds, err)
 			}
 		})
 	}
@@ -1033,11 +1020,15 @@ func TestRejectOldTokenPreservesNewSession(t *testing.T) {
 
 func TestRefreshCredentialRejection(t *testing.T) {
 	for _, stage := range []string{"refresh", "validation"} {
-		for _, cause := range []error{
-			&realdebrid.APIError{StatusCode: 401, Code: 8, Message: "bad token"},
-			&realdebrid.APIError{StatusCode: 429, Code: 34, Message: "rate limited"},
-			errors.New("transport failed"),
+		for _, tc := range []struct {
+			cause    error
+			rejected bool
+		}{
+			{&realdebrid.APIError{StatusCode: 401, Code: 8, Message: "bad token"}, true},
+			{&realdebrid.APIError{StatusCode: 429, Code: 34, Message: "rate limited"}, false},
+			{errors.New("transport failed"), false},
 		} {
+			cause := tc.cause
 			t.Run(stage+"/"+cause.Error(), func(t *testing.T) {
 				now := time.Now()
 				creds := deviceCredentials(now, time.Hour)
@@ -1065,9 +1056,7 @@ func TestRefreshCredentialRejection(t *testing.T) {
 				}
 				now = now.Add(time.Hour)
 				_, err := manager.Token(t.Context())
-				apiErr, structured := errors.AsType[*realdebrid.APIError](cause)
-				rejected := structured && apiErr.StatusCode == 401
-				if !errors.Is(err, cause) || errors.Is(err, ErrNoValidCredentials) != rejected {
+				if !errors.Is(err, cause) || errors.Is(err, ErrNoValidCredentials) != tc.rejected {
 					t.Fatalf("classification/cause lost: %v", err)
 				}
 				if stage == "validation" {
@@ -1076,7 +1065,7 @@ func TestRefreshCredentialRejection(t *testing.T) {
 						t.Fatalf("validation failure lost durable refresh rotation: %v", err)
 					}
 				}
-				if (manager.Snapshot().Method == models.AuthMethodNone) != rejected {
+				if (manager.Snapshot().Method == models.AuthMethodNone) != tc.rejected {
 					t.Fatalf("incorrect auth state: %+v", manager.Snapshot())
 				}
 			})

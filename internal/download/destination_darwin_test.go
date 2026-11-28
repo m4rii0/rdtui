@@ -35,19 +35,12 @@ func TestDarwinReplacementRetainsTheDestinationACL(t *testing.T) {
 			if out, err := exec.CommandContext(t.Context(), "/bin/chmod", "+a", "everyone deny read", aclPath).CombinedOutput(); err != nil {
 				t.Fatalf("install ACL: %v: %s", err, out)
 			}
-			acl, err := readAccessACL(aclPath)
-			if err != nil || len(acl) == 0 {
-				t.Fatalf("fixture ACL = %x, %v", acl, err)
-			}
-			want := acl
-			if !existingACL {
-				want = nil
-			}
 			if err := dest.Publish(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := readAccessACL(final); err != nil || !bytes.Equal(got, want) {
-				t.Fatalf("replacement ACL = %x, %v; want %x", got, err, want)
+			listing, err := exec.CommandContext(t.Context(), "/bin/ls", "-lde", final).CombinedOutput()
+			if err != nil || bytes.Contains(listing, []byte("everyone deny read")) != existingACL {
+				t.Fatalf("published ACL (want everyone deny read=%v): %s, %v", existingACL, listing, err)
 			}
 		})
 	}

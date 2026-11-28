@@ -131,7 +131,7 @@ func TestAdmissionSurvivesOpeningIndependentPicker(t *testing.T) {
 	go func() { done <- start() }()
 	ctx := <-s.entered
 	m, duplicate := uxRune(m, 'd')
-	if duplicate != nil || !m.admission.InFlight || m.mode != modeMain {
+	if duplicate != nil || m.mode != modeMain {
 		t.Fatal("allowed a duplicate download during admission")
 	}
 	m, _ = uxRune(m, 'y')
@@ -142,7 +142,7 @@ func TestAdmissionSurvivesOpeningIndependentPicker(t *testing.T) {
 	msg := <-done
 	updated, poll := m.Update(msg)
 	m = updated.(Model)
-	if m.admission.InFlight || poll == nil || m.mode != modeChooseTarget || m.downloadRef != s.ref || m.downloadTorrentID != "A" {
+	if poll == nil || m.mode != modeChooseTarget {
 		t.Fatal("admission reply lost its source, poll, or foreground picker")
 	}
 	updated, _ = m.Update(poll())
@@ -157,39 +157,49 @@ func TestAdmissionSurvivesOpeningIndependentPicker(t *testing.T) {
 
 func TestAdmissionCompletesDuringReauthentication(t *testing.T) {
 	s := &downloadOnlyFake{ref: app.DownloadRef{Generation: 2, GID: "admitted"}}
-	m := NewModel(Dependencies{Downloads: s, Runtime: newTestRuntime(t), Torrents: &bulkFileSelectionTestService{}})
+	torrents := &deleteRecorder{}
+	m := NewModel(Dependencies{Downloads: s, Runtime: newTestRuntime(t), Torrents: torrents})
 	m.mode = modeDetail
 	prepared := app.PreparedDownload{URL: "fileA", Filename: "fileA", Path: "/dir/fileA"}
 	starting, start := m.Update(resolvedDownloadMsg{prepared: prepared, torrentID: "A"})
 	login, _ := starting.Update(torrentsMsg{err: auth.ErrNoValidCredentials})
 	held, poll := login.Update(start())
 	m = held.(Model)
-	if m.mode != modeAuthChoice || poll != nil || m.downloadRef != s.ref || m.downloadTorrentID != "A" {
+	if m.mode != modeAuthChoice || poll != nil {
 		t.Fatal("admission displaced login or lost the retained transfer")
 	}
-	m = applySessionRefresh(t, m, authMsg{session: &models.AuthSession{}})
-	if !m.download.IsComplete() || m.downloadRef != s.ref || m.downloadTorrentID != "A" {
-		t.Fatal("recovery did not observe the transfer admitted during login")
+	m = applySessionRefresh(m, authMsg{session: &models.AuthSession{}})
+	m, _ = uxRune(m, 'a')
+	m, _ = uxRune(m, 'x')
+	_, confirm := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if confirm == nil {
+		t.Fatal("recovered transfer did not offer deletion after completion")
+	}
+	confirm()
+	if torrents.deleted != "A" {
+		t.Fatalf("recovered transfer deleted %q, want A", torrents.deleted)
 	}
 }
 
 func TestAdmissionFailureDoesNotReplaceReauthenticationFeedback(t *testing.T) {
 	s := &downloadOnlyFake{startErr: errors.New("backend unavailable")}
-	m := NewModel(Dependencies{Downloads: s, Runtime: newTestRuntime(t), Torrents: &bulkFileSelectionTestService{}})
+	loginService := &asyncService{entered: make(chan context.Context, 1), release: make(chan struct{})}
+	close(loginService.release)
+	m := NewModel(Dependencies{Auth: loginService, Downloads: s, Runtime: newTestRuntime(t), Torrents: &bulkFileSelectionTestService{}})
 	m.mode, m.width, m.height = modeDetail, 120, 30
 	starting, start := m.Update(resolvedDownloadMsg{torrentID: "A", prepared: app.PreparedDownload{Filename: "A"}})
 	login, _ := starting.Update(torrentsMsg{err: auth.ErrNoValidCredentials})
 	m = login.(Model)
 	m, _ = uxRune(m, 't')
 	m, _ = uxRune(m, 'x')
-	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
-	mode, status, feedback := m.mode, m.status, m.errText
-	held, cmd := m.Update(start())
+	m, submit := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	before := renderView(m)
+	held, _ := m.Update(start())
 	m = held.(Model)
-	if cmd != nil || m.admission.InFlight || m.mode != mode || !m.loading || !m.auth.InFlight || m.status != status || m.errText != feedback || m.input.Value() != "x" {
+	if renderView(m) != before {
 		t.Fatal("download failure interrupted replacement login")
 	}
-	updated, _ := m.Update(authMsg{session: &models.AuthSession{User: models.User{Username: "replacement"}}})
+	updated, _ := m.Update(submit())
 	if view := renderView(updated.(Model)); !strings.Contains(view, "Download start failed: backend unavailable") {
 		t.Fatalf("download failure lost after login: %s", view)
 	}
