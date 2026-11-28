@@ -410,9 +410,10 @@ func TestQueueBackendLossAbandonsUnstartedItems(t *testing.T) {
 			default:
 				r.admit(t, 0)
 				var observed models.ManagedDownload
-				if phase == "cached-success" {
+				switch phase {
+				case "cached-success":
 					observed.Status = models.ManagedDownloadStatusComplete
-				} else if phase == "cached-failure" {
+				case "cached-failure":
 					observed.Status, observed.ErrorMessage = models.ManagedDownloadStatusError, "staged publication failed"
 				}
 				receive(t, r.b.statuses).reply <- backendResult{download: observed, err: cause}

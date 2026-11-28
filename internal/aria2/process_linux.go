@@ -57,7 +57,7 @@ func liveGroupMember(group, witness int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 	for {
 		names, readErr := dir.Readdirnames(64)
 		for _, name := range names {

@@ -107,7 +107,7 @@ func TestExecProcessDoesNotWaitForDescendantZombieReaper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stdin.Close()
+	defer func() { _ = stdin.Close() }()
 	if err := launcher.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,11 @@ func TestExecProcessDoesNotWaitForDescendantZombieReaper(t *testing.T) {
 	if err := zombie.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer zombie.Wait()
+	defer func() {
+		if err := zombie.Wait(); err != nil {
+			t.Errorf("reap descendant: %v", err)
+		}
+	}()
 	if err := waitForLauncherExit(zombie.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
