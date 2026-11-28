@@ -68,6 +68,10 @@ func helpContent(m Model) []string {
 		lines = append(lines, "", headStyle.Render("Download error"))
 		lines = append(lines, strings.Split(ansi.Hardwrap(m.download.ErrorMessage, innerW, false), "\n")...)
 	}
+	if issue := m.activityIssue(); issue != "" {
+		lines = append(lines, "", headStyle.Render("Transfer interruption"))
+		lines = append(lines, strings.Split(ansi.Hardwrap(issue, innerW, false), "\n")...)
+	}
 	return lines
 }
 

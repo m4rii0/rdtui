@@ -11,10 +11,33 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestWaitForProcessGroupConfirmsEmptyAfterHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const group = 100
+		members := []int{101, 0, 102, 0, 0}
+		witnesses := []int{0, 101, 0, 102, 0}
+		scans := 0
+		err := waitForProcessGroup(group, func(pgid, witness int) (int, error) {
+			if scans >= len(members) {
+				t.Fatal("group scan continued after confirmed emptiness")
+			}
+			if pgid != group || witness != witnesses[scans] {
+				t.Fatalf("scan %d: group=%d witness=%d, want %d %d", scans, pgid, witness, group, witnesses[scans])
+			}
+			scans++
+			return members[scans-1], nil
+		})
+		if err != nil || scans != len(members) {
+			t.Fatalf("wait returned after %d scans: %v", scans, err)
+		}
+	})
+}
 
 func TestExecProcessStopsLauncherAndDescendant(t *testing.T) {
 	for _, kill := range []bool{false, true} {

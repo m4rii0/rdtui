@@ -612,6 +612,8 @@ func TestExpiredInteractiveSaveRetryUsesRotatedRefreshToken(t *testing.T) {
 	now := time.Unix(1800000000, 0)
 	store := &sessionStore{saveErr: os.ErrPermission}
 	transient := errors.New("validation unavailable")
+	refreshUnavailable := errors.New("refresh unavailable")
+	failRefresh := true
 	oauth := &sessionOAuth{
 		exchange: func(context.Context, string, string, string) (models.DeviceCredentials, error) {
 			creds := deviceCredentials(now, time.Second)
@@ -622,6 +624,14 @@ func TestExpiredInteractiveSaveRetryUsesRotatedRefreshToken(t *testing.T) {
 			if token != "exchanged-refresh" {
 				return models.DeviceCredentials{}, errors.New("lost refresh credential from the exchange")
 			}
+			stored, err := store.LoadDeviceCredentials()
+			if err != nil || stored == nil || stored.RefreshToken != "exchanged-refresh" {
+				t.Error("OAuth consumed the refresh token before a successful save")
+			}
+			if failRefresh {
+				failRefresh = false
+				return models.DeviceCredentials{}, refreshUnavailable
+			}
 			creds := deviceCredentials(now, time.Hour)
 			creds.AccessToken, creds.RefreshToken = "renewed", "renewed-refresh"
 			return creds, nil
@@ -631,6 +641,9 @@ func TestExpiredInteractiveSaveRetryUsesRotatedRefreshToken(t *testing.T) {
 	deps.Now = func() time.Time { return now }
 	var validated []string
 	deps.Validate = func(_ context.Context, token string) (models.User, error) {
+		if token == "active" {
+			return models.User{Username: token}, nil
+		}
 		validated = append(validated, token)
 		if token == "renewed" && len(validated) == 2 {
 			return models.User{}, transient
@@ -638,17 +651,29 @@ func TestExpiredInteractiveSaveRetryUsesRotatedRefreshToken(t *testing.T) {
 		return models.User{Username: token}, nil
 	}
 	manager := NewManager(deps)
+	if _, err := manager.AuthenticateWithToken(t.Context(), "active", false); err != nil {
+		t.Fatal(err)
+	}
 	code := models.DeviceCode{DeviceCode: "device-code"}
 	if _, err := manager.CompleteDeviceFlow(t.Context(), code); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("first save: %v", err)
 	}
 	now = now.Add(time.Second)
+	if _, err := manager.CompleteDeviceFlow(t.Context(), code); !errors.Is(err, os.ErrPermission) || oauth.refreshCalls.Load() != 0 {
+		t.Fatalf("expired candidate retried OAuth before fixing storage: %v, %d refreshes", err, oauth.refreshCalls.Load())
+	}
 	store.saveErr = nil
+	if _, err := manager.CompleteDeviceFlow(t.Context(), code); !errors.Is(err, refreshUnavailable) {
+		t.Fatalf("transient refresh after save: %v", err)
+	}
 	if _, err := manager.CompleteDeviceFlow(t.Context(), code); !errors.Is(err, transient) {
 		t.Fatalf("validation after refresh: %v", err)
 	}
-	if stored, err := store.LoadDeviceCredentials(); err != nil || stored != nil {
-		t.Fatalf("validation failure persisted an uncommitted login: %v", err)
+	if stored, err := store.LoadDeviceCredentials(); err != nil || stored == nil || stored.RefreshToken != "exchanged-refresh" {
+		t.Fatalf("validation failure displaced the last validated candidate: %v", err)
+	}
+	if token, err := manager.Token(t.Context()); err != nil || token != "active" {
+		t.Fatalf("incomplete candidate displaced active login: %q, %v", token, err)
 	}
 	session, err := manager.CompleteDeviceFlow(t.Context(), code)
 	if err != nil || session == nil || session.User.Username != "renewed" {
@@ -658,9 +683,51 @@ func TestExpiredInteractiveSaveRetryUsesRotatedRefreshToken(t *testing.T) {
 	if err != nil || stored == nil || stored.AccessToken != "renewed" || stored.RefreshToken != "renewed-refresh" {
 		t.Fatalf("saved the wrong rotation: %v", err)
 	}
-	if oauth.exchangeCalls.Load() != 1 || oauth.refreshCalls.Load() != 1 || !slices.Equal(validated, []string{"device", "renewed", "renewed"}) {
+	if oauth.exchangeCalls.Load() != 1 || oauth.refreshCalls.Load() != 2 || !slices.Equal(validated, []string{"device", "renewed", "renewed"}) {
 		t.Fatalf("unexpected OAuth/validation sequence: %d exchanges, %d refreshes, %v", oauth.exchangeCalls.Load(), oauth.refreshCalls.Load(), validated)
 	}
+}
+
+type pausedLoginWaiter struct {
+	context.Context
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (ctx pausedLoginWaiter) Done() <-chan struct{} {
+	close(ctx.entered)
+	<-ctx.resume
+	return ctx.Context.Done()
+}
+
+func TestCommittedDeviceLoginReturnsOwnSnapshotAfterReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		oauth := &sessionOAuth{exchange: func(context.Context, string, string, string) (models.DeviceCredentials, error) {
+			return deviceCredentials(time.Now(), time.Hour), nil
+		}}
+		m := NewManager(sessionDependencies(t, &sessionStore{}, oauth))
+		caller := pausedLoginWaiter{t.Context(), make(chan struct{}), make(chan struct{})}
+		resume := sync.OnceFunc(func() { close(caller.resume) })
+		defer resume()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			session, err := m.CompleteDeviceFlow(caller, models.DeviceCode{DeviceCode: "code"})
+			if err != nil || session == nil || session.Method != models.AuthMethodDevice || session.User.Username != "device" || session.Token != "" {
+				t.Errorf("committed login lost its own display snapshot: %+v, %v", session, err)
+			}
+		}()
+		<-caller.entered
+		synctest.Wait()
+		if snapshot := m.Snapshot(); snapshot.Method != models.AuthMethodDevice {
+			t.Fatalf("device login did not commit before replacement: %+v", snapshot)
+		}
+		if _, err := m.AuthenticateWithToken(t.Context(), "replacement", false); err != nil {
+			t.Fatal(err)
+		}
+		resume()
+		<-done
+	})
 }
 
 func TestAcceptedDeviceExchangeOutlivesCanceledWaiter(t *testing.T) {
@@ -760,14 +827,17 @@ func TestInteractiveDeviceCanceledCompletionCannotCommit(t *testing.T) {
 }
 
 func TestOverlappingLoginCannotPersistOrReturnAnotherSession(t *testing.T) {
-	for _, first := range []string{"private token", "device exchange", "device validation"} {
+	for _, first := range []string{"private token", "rejected private token", "device exchange", "rejected device exchange", "device validation"} {
 		t.Run(first, func(t *testing.T) {
 			entered, resume := make(chan struct{}), make(chan struct{})
 			store := &sessionStore{}
 			oauth := &sessionOAuth{exchange: func(context.Context, string, string, string) (models.DeviceCredentials, error) {
-				if first == "device exchange" {
+				if first == "device exchange" || first == "rejected device exchange" {
 					close(entered)
 					<-resume
+					if first == "rejected device exchange" {
+						return models.DeviceCredentials{}, errors.New("exchange rejected")
+					}
 				}
 				return deviceCredentials(time.Now(), time.Hour), nil
 			}}
@@ -778,6 +848,9 @@ func TestOverlappingLoginCannotPersistOrReturnAnotherSession(t *testing.T) {
 				if token == "older" || (token == "device" && first == "device validation") {
 					close(entered)
 					<-resume
+					if first == "rejected private token" {
+						return models.User{}, errors.New("token rejected")
+					}
 				}
 				return models.User{Username: token}, nil
 			}
@@ -786,7 +859,7 @@ func TestOverlappingLoginCannotPersistOrReturnAnotherSession(t *testing.T) {
 			go func() {
 				var session *models.AuthSession
 				var err error
-				if first == "private token" {
+				if first == "private token" || first == "rejected private token" {
 					session, err = m.AuthenticateWithToken(t.Context(), "older", true)
 				} else {
 					session, err = m.CompleteDeviceFlow(t.Context(), models.DeviceCode{DeviceCode: "code"})
@@ -802,7 +875,7 @@ func TestOverlappingLoginCannotPersistOrReturnAnotherSession(t *testing.T) {
 			if err != nil || winner == nil || winner.User.Username != "newer" || winner.Token != "" {
 				t.Fatalf("winning login: %+v, %v", winner, err)
 			}
-			if err := <-done; !errors.Is(err, errSessionReplaced) {
+			if err := <-done; !errors.Is(err, ErrSessionReplaced) {
 				t.Fatalf("superseded login: %v", err)
 			}
 			if m.Snapshot() != *winner || prefs.token != "newer" {

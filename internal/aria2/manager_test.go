@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cenkalti/rpc2"
@@ -1036,6 +1037,127 @@ func TestStartConfirmedProcessExitIsBackendLost(t *testing.T) {
 			if !errors.Is(err, download.ErrBackendLost) || !errors.Is(err, exitErr) {
 				t.Fatalf("restarted lost backend or dropped its exit cause: %v", err)
 			}
+		})
+	}
+}
+
+type gatedPublication struct {
+	stagedDestination
+	beforePublish func()
+}
+
+func (g gatedPublication) Publish(ctx context.Context) error {
+	g.beforePublish()
+	return g.stagedDestination.Publish(ctx)
+}
+
+func TestProcessExitAndPublicationShareOneVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		publishFirst bool
+	}{
+		{name: "process loss prevents late publication"},
+		{name: "claimed publication survives process loss", publishFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				queried, allowStatus := make(chan struct{}), make(chan struct{})
+				publishing, allowPublish := make(chan struct{}), make(chan struct{})
+				releaseStatus := sync.OnceFunc(func() { close(allowStatus) })
+				releasePublish := sync.OnceFunc(func() { close(allowPublish) })
+				defer releaseStatus()
+				defer releasePublish()
+				r := &lifecycleRPC{status: func(gid string) (arigo.Status, error) {
+					close(queried)
+					<-allowStatus // Simulate a result already in flight when the process exits.
+					return arigo.Status{GID: gid, Status: "complete"}, nil
+				}}
+				m := runningManager(t, r)
+				started, err := m.StartDownload(t.Context(), lifecycleRequest(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				staged := filepath.Join(r.options.Dir, r.options.Out)
+				if err := os.WriteFile(staged, []byte("downloaded"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				m.mu.Lock()
+				transfer := m.transfers[started.GID]
+				transfer.dest = gatedPublication{transfer.dest, func() {
+					close(publishing)
+					<-allowPublish
+				}}
+				reaped := m.waitDone
+				m.mu.Unlock()
+
+				type result struct {
+					status models.ManagedDownload
+					err    error
+				}
+				poll := func() <-chan result {
+					ch := make(chan result, 1)
+					go func() {
+						status, err := m.DownloadStatus(t.Context(), started.GID)
+						ch <- result{status, err}
+					}()
+					return ch
+				}
+				first := poll()
+				<-queried
+				if tc.publishFirst {
+					releaseStatus()
+					<-publishing
+				}
+				exitErr := errors.New("aria2 crashed")
+				r.proc.exit(exitErr)
+				<-reaped
+				<-r.closed
+
+				// A waiter already in the RPC query and one arriving after
+				// loss must agree; neither can declare loss ahead of a commit.
+				second := poll()
+				synctest.Wait()
+				if tc.publishFirst {
+					for _, ch := range []<-chan result{first, second} {
+						select {
+						case got := <-ch:
+							t.Fatalf("status returned before publication resolved: %+v", got)
+						default:
+						}
+					}
+					if _, err := os.Stat(staged); err != nil {
+						t.Fatalf("watcher cleaned an in-flight publication: %v", err)
+					}
+					releasePublish()
+				}
+				for _, ch := range []<-chan result{first, second} {
+					got := <-ch
+					if !errors.Is(got.err, download.ErrBackendLost) || !errors.Is(got.err, exitErr) ||
+						got.status.IsComplete() != tc.publishFirst {
+						t.Fatalf("process loss verdict: status=%+v, err=%v", got.status, got.err)
+					}
+				}
+				releaseStatus()
+				synctest.Wait()
+				if !tc.publishFirst {
+					select {
+					case <-publishing:
+						t.Fatal("late RPC result reached publication after process loss")
+					default:
+					}
+				}
+				if _, err := os.Stat(r.options.Dir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("staged download was not cleaned: %v", err)
+				}
+				payload, err := os.ReadFile(started.FilePath)
+				if tc.publishFirst {
+					if err != nil || string(payload) != "downloaded" {
+						t.Fatalf("published payload = %q, err = %v", payload, err)
+					}
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("process loss left a published file: %v", err)
+				}
+			})
 		})
 	}
 }

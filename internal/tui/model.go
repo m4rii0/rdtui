@@ -122,7 +122,7 @@ type Model struct {
 	spinner            spinner.Model
 	helpVisible        bool
 	helpOffset         int
-	activityReturnMode mode
+	transferReturnMode mode
 	quitReturnMode     mode
 	sortCursor         int
 	flash              flashState
@@ -316,6 +316,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.detailRequest.invalidate()
 		m.setup.invalidate()
 		m.downloadPoll.invalidate()
+		m.pickerCheck.invalidate()
 		m.queuePoll.invalidate()
 		m.observationPaused = true
 		m.pendingDownload = nil
@@ -324,7 +325,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resetInput()
 		m.session, m.deviceCode = nil, nil
 		m.loading, m.mode = false, modeAuthChoice
-		m.status, m.errText = "Choose an authentication method", err.Error()
+		m.status, m.errText = "Choose an authentication method", "Authentication required"
 		return m, nil
 	}
 	switch msg := msg.(type) {
@@ -332,13 +333,19 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := m.authModel.update(&m, msg)
 		return m, cmd
 	case tickMsg, torrentsMsg, detailMsg, browserReadDirMsg, addTorrentMsg,
-		importMsg, selectFilesMsg, bulkFileSelectionDetailsMsg, bulkFileSelectionResultMsg,
+		importMsg, selectFilesMsg, pickerLookupMsg, bulkFileSelectionDetailsMsg, bulkFileSelectionResultMsg,
 		deleteMsg, batchResultMsg:
 		return m.torrentsModel.update(&m, msg)
 	case bulkStartedMsg, bulkSnapshotMsg, bulkTickMsg, bulkDecisionMsg,
 		downloadTickMsg, managedDownloadMsg, resolvedDownloadMsg,
 		managedDownloadStatusMsg, downloadPathMsg, progress.FrameMsg, bulkDetailsMsg, handoffMsg:
 		return m.downloadsModel.update(&m, msg)
+	case browserEditInputMsg:
+		if m.mode == modeFileBrowser && m.browser.EditingPath && msg.session == m.browser.editSession {
+			cmd := m.browser.updatePathInput(msg.msg)
+			return m, cmd
+		}
+		return m, nil
 	case operationErrorMsg:
 		m.loading = false
 		m.errText = msg.err.Error()
@@ -398,6 +405,8 @@ func (m Model) authenticationRequired(msg tea.Msg) error {
 	case addTorrentMsg:
 		err = msg.err
 	case selectFilesMsg:
+		err = msg.err
+	case pickerLookupMsg:
 		err = msg.err
 	case deleteMsg:
 		err = msg.err
@@ -739,23 +748,20 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 		m.mode = modeMain
 		return m, nil
 	case actionBack:
-		if (m.mode == modeDownload || m.mode == modeBulkDownload) && m.activityReturnMode != "" {
-			m.mode = m.activityReturnMode
-			m.activityReturnMode = ""
-			return m, nil
-		}
 		switch m.mode {
 		case modeDetail:
 			m.detailRequest.invalidate()
 			m.mode = modeMain
-		case modeDownload:
-			m.mode = m.returnMode
-			if m.download != nil && !m.download.IsTerminal() {
-				m.status = "Download continues in background"
+		case modeDownload, modeBulkDownload:
+			leaving := m.mode
+			m.mode, m.transferReturnMode = m.transferReturnMode, ""
+			if m.mode == "" {
+				m.mode = modeMain
 			}
-		case modeBulkDownload:
-			m.mode = modeMain
-			if m.bulk != nil && !m.bulk.isFinished() {
+			// Do not use returnMode: a modal on top of a transfer can replace it.
+			if leaving == modeDownload && (m.standaloneStarting() || (m.download != nil && !m.download.IsTerminal())) {
+				m.status = "Download continues in background"
+			} else if leaving == modeBulkDownload && m.bulk != nil && !m.bulk.isFinished() {
 				m.status = "Bulk download continues in background"
 			}
 		case modeFileBrowser:
@@ -918,6 +924,7 @@ func (m Model) handleSelectFilesAction() (tea.Model, tea.Cmd) {
 		}
 		m.returnMode = modeMain
 		m.selector = newSelectFilesState(*m.detail)
+		m.pickerUnavailable = false
 		m.mode = modeSelectFiles
 		return m, nil
 	case modeDetail:
@@ -927,6 +934,7 @@ func (m Model) handleSelectFilesAction() (tea.Model, tea.Cmd) {
 		}
 		m.returnMode = modeDetail
 		m.selector = newSelectFilesState(*m.detail)
+		m.pickerUnavailable = false
 		m.mode = modeSelectFiles
 		return m, nil
 	}
@@ -960,7 +968,7 @@ func (m Model) handleCopyAction() (tea.Model, tea.Cmd) {
 
 func (m Model) handleDownloadAction() (tea.Model, tea.Cmd) {
 	if m.bulk.ownsAdmission() {
-		m.mode = modeBulkDownload
+		m.showDownloadScreen(modeBulkDownload)
 		return m, nil
 	}
 	if m.admission.InFlight {
@@ -1046,9 +1054,14 @@ func (m Model) handleDeleteAction() (tea.Model, tea.Cmd) {
 func (m Model) handlePopupCancel() (tea.Model, tea.Cmd) {
 	switch m.mode {
 	case modeSelectFiles:
+		if m.pickerCheck.InFlight {
+			m.pickerCheck.invalidate()
+			m.loading = false
+		}
 		m.mode = m.returnMode
 		return m, nil
 	case modeChooseTarget:
+		m.pickerCheck.invalidate()
 		m.setup.invalidate()
 		m.loading = false
 		m.mode = m.returnMode
@@ -1103,34 +1116,9 @@ func (m Model) handlePopupCancel() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
-	if m.mode == modeSelectFiles || m.mode == modeChooseTarget {
-		m.validatePickerSource()
-		if m.missingPickerSource() {
-			return m, nil
-		}
-	}
 	switch m.mode {
-	case modeSelectFiles:
-		ids := m.selector.selectedIDs()
-		if len(ids) == 0 {
-			m.errText = "Select at least one file"
-			return m, nil
-		}
-		m.loading = true
-		return m, selectFilesCmd(m.runtime.Context(), m.runtime, m.torrentService, m.selector.TorrentID, ids)
-	case modeChooseTarget:
-		if len(m.targets.Items) == 0 {
-			return m, nil
-		}
-		m.loading = true
-		if m.targets.Action == handoffDownload {
-			cmd := m.resolveDownload(m.targets.TorrentID, m.targets.Items[m.targets.Cursor])
-			return m, cmd
-		}
-		cmd := m.beginFeature(setupFeature, func(ctx context.Context) tea.Cmd {
-			return handoffCmd(ctx, m.runtime, m.batches, m.targets.Items[m.targets.Cursor])
-		})
-		return m, cmd
+	case modeSelectFiles, modeChooseTarget:
+		return m.confirmPicker()
 	case modeBulkOrder:
 		if m.bulk == nil || len(m.bulk.Plans) == 0 {
 			return m, nil
@@ -1181,6 +1169,7 @@ func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.returnMode = modeBulkDownload
+		m.transferReturnMode = modeMain
 		m.mode = modeBulkDownload
 		m.clearBatchSelection()
 		m.batchMode = false
@@ -1270,13 +1259,14 @@ func (m *Model) beginHandoff(action handoffAction) (tea.Model, tea.Cmd) {
 		return *m, cmd
 	}
 	m.targets = targetPickerState{TorrentID: m.detail.ID, Items: targets, Action: action}
+	m.pickerUnavailable = false
 	m.mode = modeChooseTarget
 	return *m, nil
 }
 
 func (m Model) beginBulkDownloadSetup() (tea.Model, tea.Cmd) {
 	if m.bulk.ownsAdmission() {
-		m.mode = modeBulkDownload
+		m.showDownloadScreen(modeBulkDownload)
 		return m, nil
 	}
 	selected := make([]models.Torrent, 0, len(m.batchSelected))
@@ -1359,41 +1349,43 @@ func (m Model) selectedTorrentID() string {
 
 const pickerSourceUnavailable = "Source torrent is no longer available"
 
-func (m *Model) missingPickerSource() bool {
-	switch m.mode {
+func (m Model) pickerSourceID() string {
+	switch m.modeBelowQuit() {
 	case modeSelectFiles:
-		return m.selector.TorrentID == ""
+		return m.selector.TorrentID
 	case modeChooseTarget:
-		return m.targets.TorrentID == ""
+		return m.targets.TorrentID
 	default:
-		return false
+		return ""
 	}
 }
 
-// A refresh can select a different row while a picker is open. Once its
-// source disappears, even a later list refresh must not revive that picker.
+func (m Model) missingPickerSource() bool {
+	return (m.mode == modeSelectFiles || m.mode == modeChooseTarget) &&
+		(m.pickerUnavailable || m.pickerSourceID() == "")
+}
+
 func (m *Model) validatePickerSource() {
-	var id *string
-	picker := m.modeBelowQuit()
-	switch picker {
-	case modeSelectFiles:
-		id = &m.selector.TorrentID
-	case modeChooseTarget:
-		id = &m.targets.TorrentID
-	default:
+	id := m.pickerSourceID()
+	if id == "" || m.pickerUnavailable || !m.listSnapshotKnown || len(m.torrents) >= app.TorrentSnapshotLimit {
 		return
 	}
-	if *id == "" {
-		return
+	if _, found := torrentIndexForID(m.torrents, id); !found {
+		m.markPickerSourceGone()
 	}
-	if _, exists := torrentIndexForID(m.torrents, *id); !exists {
-		*id = ""
-		if picker == modeChooseTarget {
-			if m.setup.InFlight {
-				m.loading = false
-			}
-			m.setup.invalidate()
-		}
+}
+
+func (m *Model) markPickerSourceGone() {
+	// Preserve the original ID and a terminal observation: a later list
+	// or selection change cannot revive controls backed by the old detail.
+	m.pickerUnavailable = true
+	if m.pickerCheck.InFlight {
+		m.pickerCheck.invalidate()
+		m.loading = false
+	}
+	if m.modeBelowQuit() == modeChooseTarget && m.setup.InFlight {
+		m.setup.invalidate()
+		m.loading = false
 	}
 }
 

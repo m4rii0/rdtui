@@ -5,8 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/m4rii0/rdtui/pkg/models"
 )
@@ -73,36 +74,27 @@ func TestExplicitTokenSaveUsesEnteredToken(t *testing.T) {
 }
 
 type gatedPreferenceStore struct {
-	mu      sync.Mutex
-	prefs   Config
-	saves   int
+	*Store
+	saving  atomic.Bool
 	entered chan struct{}
 	release chan struct{}
 }
 
-func (s *gatedPreferenceStore) LoadPreferences() (Config, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.prefs, nil
-}
-
 func (s *gatedPreferenceStore) SaveConfig(prefs Config) error {
-	s.mu.Lock()
-	s.saves++
-	first := s.saves == 1
-	s.mu.Unlock()
+	first := !s.saving.Swap(true)
+	s.entered <- struct{}{}
 	if first {
-		close(s.entered)
 		<-s.release
 	}
-	s.mu.Lock()
-	s.prefs = prefs
-	s.mu.Unlock()
-	return nil
+	return s.Store.SaveConfig(prefs)
 }
 
 func TestConcurrentPreferenceUpdatesPreserveBothChanges(t *testing.T) {
-	store := &gatedPreferenceStore{entered: make(chan struct{}), release: make(chan struct{})}
+	store := &gatedPreferenceStore{
+		Store:   NewStoreAt(t.TempDir()),
+		entered: make(chan struct{}, 2),
+		release: make(chan struct{}),
+	}
 	repo, err := NewRepository(store, Overrides{}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -115,23 +107,26 @@ func TestConcurrentPreferenceUpdatesPreserveBothChanges(t *testing.T) {
 		})
 	}()
 	<-store.entered
-	// A goroutine-start signal alone doesn't prove that the second writer
-	// encountered the first. Probe admission while the first save is gated.
-	if repo.mu.TryLock() {
-		repo.mu.Unlock()
-		close(store.release)
-		<-firstDone
-		t.Fatal("another writer could enter while the first save was in flight")
-	}
+	secondStarted := make(chan struct{})
 	go func() {
+		close(secondStarted)
 		secondDone <- repo.Update(func(prefs *Config) error {
-			if prefs.Aria2BinaryPath != "/changed/aria2c" {
-				return errors.New("second change did not see the first commit")
-			}
 			prefs.DefaultDownloadDir = "/changed/downloads"
 			return nil
 		})
 	}()
+	<-secondStarted
+	// The first save is still gated. Give the competing writer a chance to
+	// reach the store before releasing the first; neither a second save nor
+	// a rejected update is a valid outcome while it waits.
+	select {
+	case <-store.entered:
+		t.Error("second save reached the store while the first was in flight")
+	case err := <-secondDone:
+		t.Errorf("second update returned before the first committed: %v", err)
+		secondDone <- err
+	case <-time.After(25 * time.Millisecond):
+	}
 	close(store.release)
 	firstErr, secondErr := <-firstDone, <-secondDone
 	if firstErr != nil || secondErr != nil {
@@ -274,14 +269,28 @@ func TestRepositoryRejectsUnreadablePreferences(t *testing.T) {
 }
 
 func TestResolveValidatesEffectiveEndpoints(t *testing.T) {
-	for _, endpoint := range []string{"/relative", "ftp://example.test", "http://", "https://user:secret@example.test", "https://example.test?q=x", "https://example.test/#fragment", "https://example.test/#", "http://127.0.0.1:65536", "http://[::1]:0"} {
-		if _, err := Resolve(Config{}, Overrides{OAuthBaseURL: endpoint}, t.TempDir()); err == nil {
-			t.Errorf("accepted invalid OAuth base URL: %s", endpoint)
+	home := t.TempDir()
+	for _, endpoint := range []string{
+		"/relative", "ftp://example.test", "http://", "https://user:secret@example.test",
+		"https://example.test?q=x", "https://example.test/#fragment", "https://example.test/#",
+		"http://127.0.0.1:65536", "http://[::1]:0",
+		"http://localhost]/oauth/v2", "http://local[host/oauth/v2", "http://[::1]]/oauth/v2",
+		"http://[example.test]/oauth/v2", "http://[127.0.0.1]/oauth/v2", "http://::1/oauth/v2",
+	} {
+		if _, err := Resolve(Config{}, Overrides{OAuthBaseURL: endpoint}, home); err == nil || !strings.Contains(err.Error(), "oauth_base_url") {
+			t.Errorf("invalid OAuth base URL %s: %v", endpoint, err)
+		}
+		if _, err := Resolve(Config{APIBaseURL: endpoint}, Overrides{}, home); err == nil || !strings.Contains(err.Error(), "api_base_url") {
+			t.Errorf("invalid API base URL %s: %v", endpoint, err)
 		}
 	}
-	for _, endpoint := range []string{"http://127.0.0.1:8080/rest", "http://[::1]:65535/rest"} {
-		if _, err := Resolve(Config{APIBaseURL: "invalid"}, Overrides{APIBaseURL: endpoint}, t.TempDir()); err != nil {
-			t.Errorf("valid effective API endpoint %s: %v", endpoint, err)
+	for _, endpoint := range []string{
+		"https://provider.example./custom%2Fpath/", "http://localhost/rest",
+		"http://127.0.0.1:8080/rest", "http://[::1]:65535/rest", "http://[fe80::1%25eth0]/rest",
+	} {
+		got, err := Resolve(Config{APIBaseURL: "invalid"}, Overrides{APIBaseURL: endpoint, OAuthBaseURL: endpoint}, home)
+		if err != nil || got.APIBaseURL != endpoint || got.OAuthBaseURL != endpoint {
+			t.Errorf("valid custom endpoint %s changed or rejected: %+v, %v", endpoint, got, err)
 		}
 	}
 }

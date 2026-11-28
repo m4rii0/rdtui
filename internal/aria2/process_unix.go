@@ -38,7 +38,7 @@ func (p *execProcess) Wait() error {
 	group := p.group
 	err := waitForLauncherExit(group)
 	if err == nil {
-		err = waitForProcessGroup(group)
+		err = waitForProcessGroup(group, liveGroupMember)
 	}
 	if err != nil {
 		err = errors.Join(err, p.Kill())
@@ -53,15 +53,18 @@ func (p *execProcess) Wait() error {
 	return errors.Join(err, waitErr)
 }
 
-func waitForProcessGroup(group int) error {
-	// Only wrappers with descendants need polling; the direct process can
-	// be waited on by the kernel without a polling loop.
-	for member := 0; ; {
+func waitForProcessGroup(group int, scan func(group, witness int) (int, error)) error {
+	// A group census is not atomic: a member can fork and exit while the
+	// scan passes it and miss the new member. Keep the launcher unreaped
+	// through a second full scan after the first seemingly empty one.
+	member, empty := 0, false
+	for {
 		var err error
-		member, err = liveGroupMember(group, member)
-		if err != nil || member == 0 {
+		member, err = scan(group, member)
+		if err != nil || (empty && member == 0) {
 			return err
 		}
+		empty = member == 0
 		time.Sleep(25 * time.Millisecond)
 	}
 }

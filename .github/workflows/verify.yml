@@ -40,7 +40,7 @@ jobs:
         run: make test-race
 
   native:
-    name: Persistence, downloads and desktop integration (${{ matrix.os }})
+    name: Native persistence, download and desktop integration (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +52,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - run: go test ./internal/config ./internal/download
+      - run: go test ./internal/config ./internal/download ./internal/debug
+      - run: go test -run 'TestExecProcess' ./internal/aria2
       - if: runner.os == 'Windows'
-        run: go test -run 'Desktop|TestExecProcessStopsLauncherAndDescendant' ./cmd/rdtui ./internal/aria2
+        run: go test -run 'Desktop' ./cmd/rdtui

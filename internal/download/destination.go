@@ -29,11 +29,13 @@ func StageDestination(final string, replace bool) (*Destination, error) {
 
 func (d *Destination) Path() string { return filepath.Join(d.dir, "payload") }
 
+// Publish returns success once the final name is committed, even if the
+// context is canceled afterward.
 func (d *Destination) Publish(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := publishFile(d.Path(), d.final, d.replace); err != nil {
+	if err := publishFile(ctx, d.Path(), d.final, d.replace); err != nil {
 		return fmt.Errorf("publish %s: %w", d.final, err)
 	}
 	return nil

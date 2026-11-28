@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -414,6 +415,7 @@ func TestAPIErrorPreservesStatusAndCode(t *testing.T) {
 		{"unauthorized", `{"error":"Bad token","error_code":8}`, "Bad token", "real-debrid error 401 (8): Bad token", 401, 8},
 		{"code only", `{"error_code":9}`, `{"error_code":9}`, `real-debrid error 403 (9): {"error_code":9}`, 403, 9},
 		{"rate limit", `{"error":"Too many requests","error_code":5}`, "Too many requests", "real-debrid error 429 (5): Too many requests", 429, 5},
+		{"rate limit with OAuth-only field", `{"error":"Too many requests","error_code":5,"error_description":{"retry":true}}`, "Too many requests", "real-debrid error 429 (5): Too many requests", 429, 5},
 		{"plain text", " upstream failure\n", "upstream failure", "real-debrid error 502: upstream failure", 502, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -505,16 +507,23 @@ func TestDevicePollResponses(t *testing.T) {
 		name, body string
 		status     int
 		pending    bool
+		code       int
 	}{
-		{"pending", `{"error":"authorization_pending"}`, 400, true},
-		{"legacy denied", `{"error":"access_denied"}`, 403, true},
-		{"not yet available", `{"error":"not_found"}`, 404, true},
-		{"legacy JSON 404", `{}`, 404, true},
-		{"user refusal", `{"error":"access_denied","error_description":"The user denied access."}`, 403, false},
-		{"permission denied", `{"error":"permission_denied","error_code":9}`, 403, false},
-		{"expired", `{"error":"expired_token"}`, 404, false},
-		{"rate limited", `{"error":"slow_down","error_code":5}`, 429, false},
-		{"gateway", `authorization_pending`, 404, false},
+		{"pending", `{"error":"authorization_pending"}`, 400, true, 0},
+		{"legacy denied", `{"error":"access_denied"}`, 403, true, 0},
+		{"denied but explicitly pending", `{"error":"access_denied","error_description":"Authorization is still pending"}`, 403, true, 0},
+		{"pending description with formatting and a generic code", `{"error":"access_denied","error_description":" Authorization Pending. ","error_code":9}`, 403, true, 9},
+		{"not yet available", `{"error":"not_found"}`, 404, true, 0},
+		{"legacy JSON 404", `{}`, 404, true, 0},
+		{"user refusal", `{"error":"access_denied","error_description":"The user denied access."}`, 403, false, 0},
+		{"refusal mentioning pending", `{"error":"access_denied","error_description":"The user refused the pending authorization."}`, 403, false, 0},
+		{"invalid description keeps API code", `{"error":"access_denied","error_code":9,"error_description":{}}`, 403, false, 9},
+		{"permission denied", `{"error":"permission_denied","error_code":9}`, 403, false, 9},
+		{"expired", `{"error":"expired_token","error_description":"Authorization is still pending"}`, 404, false, 0},
+		{"slow down", `{"error":"slow down","error_description":"Authorization is still pending"}`, 404, false, 0},
+		{"rate limited", `{"error":"slow_down","error_code":5}`, 429, false, 5},
+		{"rate limit status wins", `{"error":"access_denied","error_description":"Authorization is still pending","error_code":5}`, 429, false, 5},
+		{"gateway", `authorization_pending`, 404, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -527,8 +536,8 @@ func TestDevicePollResponses(t *testing.T) {
 				t.Fatalf("poll: %v", err)
 			}
 			if !tc.pending {
-				if detail, ok := errors.AsType[*APIError](err); !ok || detail.StatusCode != tc.status {
-					t.Fatalf("lost status: %v", err)
+				if detail, ok := errors.AsType[*APIError](err); !ok || detail.StatusCode != tc.status || detail.Code != tc.code {
+					t.Fatalf("lost status or code: %v", err)
 				}
 			}
 		})
@@ -672,6 +681,45 @@ func TestAnonymousTorrentRedirectThenAuthenticatedUpload(t *testing.T) {
 	_, err = client.AddTorrentURL(t.Context(), provider.URL+"/source")
 	if _, ok := errors.AsType[*APIError](err); ok || err == nil || !strings.Contains(err.Error(), "source returned HTTP 401") || uploads.Load() != 1 {
 		t.Fatalf("source failure: %v", err)
+	}
+}
+
+func TestTorrentPathClosedBeforeUpload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file.torrent")
+	const contents = "torrent metadata"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient("token", "", "", WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		defer func() { _ = r.Body.Close() }()
+		// Unix permits renaming open files; on Linux check the actual
+		// descriptors as well. On Windows the rename requires a closed handle.
+		if runtime.GOOS == "linux" {
+			const fdDir = "/proc/self/fd"
+			fds, err := os.ReadDir(fdDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, fd := range fds {
+				if open, err := os.Stat(filepath.Join(fdDir, fd.Name())); err == nil && os.SameFile(info, open) {
+					t.Error("source torrent was still open during upload")
+				}
+			}
+		}
+		if err := os.Rename(path, path+".moved"); err != nil {
+			t.Errorf("rename source during upload: %v", err)
+		}
+		if body, err := io.ReadAll(r.Body); err != nil || string(body) != contents {
+			t.Errorf("torrent upload body = %q, %v", body, err)
+		}
+		return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader(`{"id":"added"}`))}, nil
+	})}))
+	if result, err := client.AddTorrentPath(t.Context(), path); err != nil || result.ID != "added" {
+		t.Fatalf("torrent upload = %+v, %v", result, err)
 	}
 }
 

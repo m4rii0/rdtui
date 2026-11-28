@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -310,6 +311,120 @@ func TestTransferContextCancelsHTTP(t *testing.T) {
 	}
 	if err := m.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type publicationTestBody struct {
+	io.Reader
+	onEOF   func()
+	onClose func() error
+}
+
+func (b publicationTestBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if errors.Is(err, io.EOF) && b.onEOF != nil {
+		b.onEOF()
+	}
+	return n, err
+}
+
+func (b publicationTestBody) Close() error {
+	if b.onClose != nil {
+		return b.onClose()
+	}
+	return nil
+}
+
+func TestDirectCancellationRespectsPublicationBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		shutdown, afterCommit bool
+	}{
+		{name: "transfer before commit"},
+		{name: "manager before commit", shutdown: true},
+		{name: "transfer after commit", afterCommit: true},
+		{name: "manager after commit", shutdown: true, afterCommit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deadline, finish := context.WithTimeout(t.Context(), 5*time.Second)
+			defer finish()
+			ctx, cancel := context.WithCancel(deadline)
+			defer cancel()
+			m := NewManager()
+			dir := t.TempDir()
+			t.Cleanup(func() { _ = m.Shutdown(context.Background()) })
+			final := filepath.Join(dir, "file")
+			if err := os.WriteFile(final, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			atBoundary, release := make(chan context.Context, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			m.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				pause := func() {
+					atBoundary <- r.Context()
+					<-release
+				}
+				body := publicationTestBody{Reader: strings.NewReader("new"), onEOF: pause}
+				if tc.afterCommit {
+					body.onEOF = nil
+					body.onClose = func() error {
+						pause()
+						return r.Context().Err()
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: body, ContentLength: 3}, nil
+			})
+			d, err := m.StartDownload(ctx, models.ManagedDownloadRequest{
+				URL: "https://example.com/file", Dir: dir, Filename: "file", Replace: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var request context.Context
+			select {
+			case request = <-atBoundary:
+			case <-deadline.Done():
+				t.Fatal("transfer did not reach publication boundary")
+			}
+			want := "old"
+			if tc.afterCommit {
+				want = "new"
+			}
+			if data, err := os.ReadFile(final); err != nil || string(data) != want {
+				t.Fatalf("before cancellation: got %q, %v; want %q", data, err, want)
+			}
+			done := make(chan error, 1)
+			if tc.shutdown {
+				go func() { done <- m.Shutdown(deadline) }()
+			} else {
+				cancel()
+			}
+			select {
+			case <-request.Done():
+			case <-deadline.Done():
+				t.Fatal("cancellation did not reach download")
+			}
+			unblock()
+			if tc.shutdown {
+				err = <-done
+			} else {
+				err = m.Shutdown(deadline)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := m.DownloadStatus(deadline, d.GID)
+			if err != nil || !status.IsTerminal() || status.IsComplete() != tc.afterCommit {
+				t.Fatalf("completion after cancellation: %+v, %v", status, err)
+			}
+			if !tc.afterCommit && (!status.IsError() || !strings.Contains(status.ErrorMessage, context.Canceled.Error())) {
+				t.Fatalf("unpublished transfer did not report cancellation: %+v", status)
+			}
+			if data, err := os.ReadFile(final); err != nil || string(data) != want {
+				t.Fatalf("after cancellation: got %q, %v; want %q", data, err, want)
+			}
+		})
 	}
 }
 

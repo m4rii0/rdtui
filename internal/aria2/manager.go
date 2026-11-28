@@ -86,23 +86,28 @@ type Manager struct {
 	startupPollInterval time.Duration
 }
 
+type stagedDestination interface {
+	Publish(context.Context) error
+	Cleanup() error
+}
+
 type transfer struct {
-	adding bool         // Protected by Manager.mu during admission.
-	query  *statusQuery // Protected by Manager.mu; shared by the monitor and callers.
+	// Admission, the shared query, and the terminal claim use Manager.mu.
+	adding        bool
+	query         *statusQuery
+	finishing     bool
+	cancelPublish context.CancelFunc
+	terminal      models.ManagedDownload
 
 	ctx       context.Context
 	req       models.ManagedDownloadRequest
-	dest      *download.Destination
-	cleanup   func()
+	dest      stagedDestination
 	gid       string
 	reaped    <-chan error
 	uncertain bool
 
-	// Concurrent observations can publish at most once and all see the same
-	// terminal result, including a local failure to claim the destination.
-	mu       sync.Mutex
+	// Closing finished publishes the immutable terminal result.
 	finished chan struct{}
-	terminal *models.ManagedDownload
 }
 
 type statusQuery struct {
@@ -177,7 +182,6 @@ func (m *Manager) startTransfer(ctx context.Context, req models.ManagedDownloadR
 		return models.ManagedDownload{}, fmt.Errorf("stage download: %w", err)
 	}
 	t.dest = dest
-	t.cleanup = sync.OnceFunc(func() { _ = dest.Cleanup() })
 	m.mu.Lock()
 	rpc := m.rpc
 	if m.closing {
@@ -263,10 +267,7 @@ func (m *Manager) watchTransfer(t *transfer, startDone <-chan struct{}, cancelSt
 	case <-startDone:
 	}
 	<-startDone
-	if t.cleanup == nil {
-		return
-	}
-	defer t.cleanup()
+	defer m.cleanupTransfer(t)
 	if t.gid == "" {
 		if t.uncertain {
 			<-t.reaped
@@ -288,6 +289,8 @@ func (m *Manager) watchTransfer(t *transfer, startDone <-chan struct{}, cancelSt
 	select {
 	case <-t.finished:
 		return
+	case <-t.reaped:
+		return
 	default:
 	}
 	m.mu.Lock()
@@ -300,17 +303,27 @@ func (m *Manager) watchTransfer(t *transfer, startDone <-chan struct{}, cancelSt
 	removeErr := rpc.ForceRemove(t.gid)
 	for {
 		status, err := rpc.TellStatus(t.gid, statusKeys()...)
-		if err == nil && t.observe(m.ctx, status).IsTerminal() {
+		if err == nil && m.observe(t, status).IsTerminal() {
 			return
 		}
 		if err != nil || removeErr != nil {
 			// A failed remove/confirmation cannot authorize an orphaned transfer.
-			m.beginShutdown()
+			m.mu.Lock()
+			if !m.lost {
+				m.beginShutdownLocked()
+			}
+			m.mu.Unlock()
 			<-t.reaped
 			return
 		}
 		timer := time.NewTimer(time.Second)
 		select {
+		case <-t.finished:
+			timer.Stop()
+			return
+		case <-t.reaped:
+			timer.Stop()
+			return
 		case <-m.ctx.Done():
 			timer.Stop()
 			<-t.reaped
@@ -320,12 +333,21 @@ func (m *Manager) watchTransfer(t *transfer, startDone <-chan struct{}, cancelSt
 	}
 }
 
-func (t *transfer) observe(managerCtx context.Context, status arigo.Status) models.ManagedDownload {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.terminal != nil {
-		return *t.terminal
+func (m *Manager) cleanupTransfer(t *transfer) {
+	m.mu.Lock()
+	claimed := t.finishing || t.terminal.IsTerminal()
+	dest := t.dest
+	m.mu.Unlock()
+	if claimed {
+		// The observer owns the stage until publication and cleanup finish.
+		<-t.finished
+	} else if dest != nil {
+		// No new claim is possible: admission failed or the process stopped.
+		_ = dest.Cleanup()
 	}
+}
+
+func (m *Manager) observe(t *transfer, status arigo.Status) models.ManagedDownload {
 	d := models.ManagedDownload{
 		GID: t.gid, URL: t.req.URL, Filename: t.req.Filename, Directory: t.req.Dir,
 		FilePath:        filepath.Join(t.req.Dir, t.req.Filename),
@@ -336,18 +358,56 @@ func (t *transfer) observe(managerCtx context.Context, status arigo.Status) mode
 		Connections:     int(status.Connections),
 		ErrorMessage:    status.ErrorMessage,
 	}
+	m.mu.Lock()
+	if t.terminal.IsTerminal() {
+		d := t.terminal
+		m.mu.Unlock()
+		return d
+	}
+	if t.finishing {
+		m.mu.Unlock()
+		<-t.finished
+		return t.terminal
+	}
+	if m.lost || m.closing {
+		m.mu.Unlock()
+		return models.ManagedDownload{}
+	}
+	if !d.IsTerminal() {
+		m.mu.Unlock()
+		return d
+	}
+	// Claim publication before releasing mu. Process loss wins if it was
+	// recorded earlier; otherwise status and cleanup join this terminal commit.
+	t.finishing = true
+	dest := t.dest
+	var publishCtx context.Context
+	var cancel context.CancelFunc
 	if d.IsComplete() {
-		if managerCtx.Err() != nil || t.ctx.Err() != nil {
+		if t.ctx.Err() != nil {
 			d.Status = models.ManagedDownloadStatusRemoved
-		} else if err := t.dest.Publish(t.ctx); err != nil {
+		} else {
+			publishCtx, cancel = context.WithCancel(t.ctx)
+			t.cancelPublish = cancel
+		}
+	}
+	m.mu.Unlock()
+
+	if publishCtx != nil {
+		err := dest.Publish(publishCtx)
+		cancel()
+		if err != nil {
 			d.Status, d.ErrorMessage = models.ManagedDownloadStatusError, err.Error()
 		}
 	}
-	if d.IsTerminal() {
-		t.cleanup()
-		t.terminal = new(d)
-		close(t.finished)
-	}
+	_ = dest.Cleanup()
+
+	m.mu.Lock()
+	t.finishing = false
+	t.cancelPublish = nil
+	t.terminal = d
+	close(t.finished)
+	m.mu.Unlock()
 	return d
 }
 
@@ -361,73 +421,76 @@ func (m *Manager) DownloadStatus(ctx context.Context, gid string) (models.Manage
 		return models.ManagedDownload{}, download.ErrClosed
 	}
 	t := m.transfers[gid]
-	if terminal, loss, ok := m.statusVerdictLocked(t); ok {
-		m.mu.Unlock()
-		return terminal, loss
-	}
-	rpc := m.rpc
-	if rpc == nil {
-		m.mu.Unlock()
-		return models.ManagedDownload{}, ErrNotRunning
-	}
-	if t == nil {
-		m.mu.Unlock()
-		return models.ManagedDownload{}, fmt.Errorf("download not found: %s", gid)
-	}
-	query := t.query
-	if query == nil {
-		query = &statusQuery{done: make(chan struct{})}
-		t.query = query
-		m.wg.Go(func() {
-			status, err := rpc.TellStatus(gid, statusKeys()...)
-			if err != nil {
-				query.err = fmt.Errorf("fetch download status: %w", err)
-			} else {
-				query.download = t.observe(m.ctx, status)
-			}
-			m.mu.Lock()
-			t.query = nil
-			close(query.done)
-			m.mu.Unlock()
-		})
-	}
-	m.mu.Unlock()
+	var query *statusQuery
 	var observed models.ManagedDownload
 	var err error
-	select {
-	case <-query.done:
-		observed, err = query.download, query.err
-	case <-t.finished:
-	case <-t.reaped:
-	case <-ctx.Done():
-		return models.ManagedDownload{}, ctx.Err()
-	case <-m.ctx.Done():
-		return models.ManagedDownload{}, download.ErrClosed
+	for {
+		var done, finished <-chan struct{}
+		var reaped <-chan error
+		switch {
+		case t != nil && t.terminal.IsTerminal():
+			terminal, loss := t.terminal, m.backendLossLocked()
+			m.mu.Unlock()
+			return terminal, loss
+		case m.closing:
+			m.mu.Unlock()
+			return models.ManagedDownload{}, download.ErrClosed
+		case t != nil && t.finishing:
+			// Only the terminal commit can still change the verdict. In
+			// particular, an already-closed reaper must not wake us again.
+			finished = t.finished
+		case m.lost:
+			loss := m.backendLossLocked()
+			m.mu.Unlock()
+			return models.ManagedDownload{}, loss
+		case query != nil:
+			m.mu.Unlock()
+			return observed, err
+		case m.rpc == nil:
+			m.mu.Unlock()
+			return models.ManagedDownload{}, ErrNotRunning
+		case t == nil:
+			m.mu.Unlock()
+			return models.ManagedDownload{}, fmt.Errorf("download not found: %s", gid)
+		default:
+			query = m.queryStatusLocked(t)
+			done, finished, reaped = query.done, t.finished, t.reaped
+		}
+		m.mu.Unlock()
+		select {
+		case <-done:
+			observed, err = query.download, query.err
+		case <-finished:
+		case <-reaped:
+		case <-ctx.Done():
+			return models.ManagedDownload{}, ctx.Err()
+		case <-m.ctx.Done():
+			return models.ManagedDownload{}, download.ErrClosed
+		}
+		m.mu.Lock()
 	}
-	// The cancellation watcher can confirm removal independently of this RPC.
-	// Recheck the terminal cache and backend health together, even if query.done
-	// won the select after Close interrupted an outstanding request.
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if terminal, loss, ok := m.statusVerdictLocked(t); ok {
-		return terminal, loss
-	}
-	if m.closing {
-		return models.ManagedDownload{}, download.ErrClosed
-	}
-	return observed, err
 }
 
-func (m *Manager) statusVerdictLocked(t *transfer) (models.ManagedDownload, error, bool) {
-	loss := m.backendLossLocked()
-	if t != nil {
-		select {
-		case <-t.finished:
-			return *t.terminal, loss, true
-		default:
-		}
+func (m *Manager) queryStatusLocked(t *transfer) *statusQuery {
+	if t.query != nil {
+		return t.query
 	}
-	return models.ManagedDownload{}, loss, loss != nil
+	rpc := m.rpc
+	query := &statusQuery{done: make(chan struct{})}
+	t.query = query
+	m.wg.Go(func() {
+		status, err := rpc.TellStatus(t.gid, statusKeys()...)
+		if err != nil {
+			query.err = fmt.Errorf("fetch download status: %w", err)
+		} else {
+			query.download = m.observe(t, status)
+		}
+		m.mu.Lock()
+		t.query = nil
+		close(query.done)
+		m.mu.Unlock()
+	})
+	return query
 }
 
 func (m *Manager) backendLossLocked() error {
@@ -464,6 +527,11 @@ func (m *Manager) beginShutdownLocked() {
 	}
 	m.closing = true
 	m.cancel()
+	for _, t := range m.transfers {
+		if t.cancelPublish != nil {
+			t.cancelPublish()
+		}
+	}
 	rpc, proc, waitDone := m.rpc, m.process, m.waitDone
 	// The process is exclusively owned; transport interruption and process
 	// termination must each proceed even if the other side is blocked.

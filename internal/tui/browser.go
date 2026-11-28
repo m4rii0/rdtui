@@ -31,6 +31,11 @@ type browserReadDirMsg struct {
 	err     error
 }
 
+type browserEditInputMsg struct {
+	session *byte
+	msg     tea.Msg
+}
+
 type navFrame struct {
 	Cursor int
 }
@@ -50,6 +55,7 @@ type fileBrowserState struct {
 
 	pathInput       textinput.Model
 	EditingPath     bool
+	editSession     *byte
 	editCompletions []browserEntry
 	editCursor      int
 }
@@ -86,6 +92,10 @@ func (b *fileBrowserState) showEditedDirectory(retryFailed bool) tea.Cmd {
 
 func (b *fileBrowserState) requestMatches(dir string) bool {
 	return b.request != nil && b.request.dir == dir && b.request.showHidden == b.ShowHidden
+}
+
+func (b *fileBrowserState) readPending() bool {
+	return b.request != nil && b.observation.request != b.request
 }
 
 func (b *fileBrowserState) requestDirectory(dir string) tea.Cmd {
@@ -364,6 +374,7 @@ func (b *fileBrowserState) selectedPaths() []string {
 func (b *fileBrowserState) startEditing() tea.Cmd {
 	b.pathInput.SetValue(b.CurrentDir + string(os.PathSeparator))
 	b.EditingPath = true
+	b.editSession = new(byte)
 	b.editCursor = 0
 	b.pathInput.Focus()
 	return b.updateCompletions()
@@ -371,6 +382,7 @@ func (b *fileBrowserState) startEditing() tea.Cmd {
 
 func (b *fileBrowserState) stopEditing() {
 	b.EditingPath = false
+	b.editSession = nil
 	b.pathInput.Blur()
 	b.editCompletions = nil
 	b.editCursor = 0
@@ -380,6 +392,10 @@ func (b *fileBrowserState) updatePathInput(msg tea.Msg) tea.Cmd {
 	before := b.pathInput.Value()
 	var cmd tea.Cmd
 	b.pathInput, cmd = b.pathInput.Update(msg)
+	if _, key := msg.(tea.KeyPressMsg); key && cmd != nil {
+		read, session := cmd, b.editSession
+		cmd = func() tea.Msg { return browserEditInputMsg{session: session, msg: read()} }
+	}
 	if b.pathInput.Value() == before {
 		return cmd
 	}
@@ -416,7 +432,7 @@ func (b *fileBrowserState) filterCompletions(prefix string) {
 }
 
 func (b *fileBrowserState) tabComplete() tea.Cmd {
-	if len(b.editCompletions) == 0 {
+	if b.readPending() || len(b.editCompletions) == 0 {
 		return nil
 	}
 	dirPart, _ := filepath.Split(b.pathInput.Value())
@@ -438,6 +454,9 @@ func (b *fileBrowserState) tabComplete() tea.Cmd {
 }
 
 func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
+	if b.readPending() {
+		return nil, false, "", ""
+	}
 	if len(b.editCompletions) > 0 && b.editCursor >= 0 && b.editCursor < len(b.editCompletions) {
 		highlighted := b.editCompletions[b.editCursor]
 		typedVal := strings.TrimSpace(b.pathInput.Value())
@@ -594,7 +613,11 @@ func (b fileBrowserState) viewEditing(width, height int) string {
 
 	entries := b.editCompletions
 	if len(entries) == 0 {
-		lines = append(lines, "  (no matches)")
+		message := "  (no matches)"
+		if b.readPending() {
+			message = "  (reading directory...)"
+		}
+		lines = append(lines, message)
 		for i := 1; i < listH; i++ {
 			lines = append(lines, "")
 		}

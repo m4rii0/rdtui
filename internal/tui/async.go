@@ -50,6 +50,7 @@ const (
 	listFeature
 	setupFeature
 	admissionFeature
+	pickerFeature
 )
 
 type queueIdentity struct {
@@ -78,6 +79,8 @@ func (m *Model) feature(feature asyncFeature) *asyncRequest {
 		return &m.list
 	case admissionFeature:
 		return &m.admission
+	case pickerFeature:
+		return &m.pickerCheck
 	default:
 		return &m.setup
 	}

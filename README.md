@@ -72,6 +72,8 @@ the binaries and checksums with GitHub artifact attestations.
 Only then does the workflow create and push the tag and publish the release.
 Retrying publication for an older stable tag does not make it `latest` if a
 newer stable release has already been published.
+If a same-version retry finds a draft, it uploads the assets before publishing
+the draft with the original release channel.
 The final stable release is rebuilt, not promoted from an RC's existing assets:
 select the same tested commit/ref when publishing it, and ensure the target
 stable version has not advanced since testing.
@@ -174,6 +176,9 @@ If you prefer, choose token auth and paste your Real-Debrid private API token.
 
 The token field masks typed and pasted text. Debug logs omit the contents of
 keypresses. The token is validated before the torrent UI is enabled.
+
+If another process keeps `debug.log` open on Windows, the current session writes
+to a separate private log and prints its path on stderr.
 
 You can also provide it through:
 
@@ -340,6 +345,8 @@ reserves download admission even while resolving URLs or awaiting overwrite;
 another download cannot be inserted into it. Declining overwrite skips that item
 and continues the queue. Recoverable status-query errors retain the last progress
 snapshot and retry rather than starting another transfer.
+If aria2 exits, the queue reports why it stopped without reclassifying files
+that were already published.
 
 Quit or termination closes admission and cancels active work, with one shared
 two-second cleanup budget; cleanup errors are reported. An ambiguous aria2 start
@@ -361,8 +368,11 @@ For torrents in `waiting_files_selection`, the app preselects the largest file b
 The file browser only shows directories and `.torrent` files. You can select multiple `.torrent` files before importing them as a batch. Local and remote `.torrent` metadata files can be up to 16 MiB; this limit does not apply to downloaded content.
 `Ctrl+A` toggles all files shown in the current directory without clearing
 files selected in other directories.
+While path completions are loading, Tab and Enter wait for that directory's
+results instead of acting on an empty list.
 
-Batch imports preserve partial success: if some uploads fail, the successful torrents remain added and the app reports which files failed.
+Batch imports preserve partial success: successful torrents remain added, and
+the app reports which files failed and why.
 
 ## Testing
 

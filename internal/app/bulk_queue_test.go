@@ -379,6 +379,25 @@ func TestQueueCancelWaitsForTransferStop(t *testing.T) {
 	}
 }
 
+func TestQueueCancelPreservesConfirmedPublication(t *testing.T) {
+	r := newQueueRig(t, false)
+	id := r.start(t, 2)
+	call := r.admit(t, 0)
+	query := receive(t, r.b.statuses)
+	if err := r.q.Cancel(id); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, call.ctx.Done())
+	query.reply <- backendResult{download: models.ManagedDownload{Status: models.ManagedDownloadStatusComplete}}
+	s := finishQueue(t, r, id)
+	if first := s.Items[0].Outcome; first.Kind != OutcomeSuccess || first.Err != nil || first.URL == "" {
+		t.Fatalf("confirmed publication was lost: %+v", first)
+	}
+	if second := s.Items[1].Outcome; second.Kind != OutcomeCanceled || s.StopErr != nil {
+		t.Fatalf("queue did not stop on cancel: %+v, %v", second, s.StopErr)
+	}
+}
+
 func TestQueueUncertainStartCancelsRemaining(t *testing.T) {
 	r := newQueueRig(t, false)
 	id := r.start(t, 2)
@@ -419,6 +438,9 @@ func TestQueueBackendLossAbandonsUnstartedItems(t *testing.T) {
 				receive(t, r.b.statuses).reply <- backendResult{download: observed, err: cause}
 			}
 			s := finishQueue(t, r, id)
+			if !errors.Is(s.StopErr, cause) {
+				t.Fatalf("queue stopped without backend loss cause: %v", s.StopErr)
+			}
 			first := s.Items[0].Outcome
 			if phase == "cached-success" {
 				if first.Kind != OutcomeSuccess || first.Err != nil || !s.Download.Download.IsComplete() {

@@ -33,24 +33,42 @@ else
 fi
 
 assets=(bin/rdtui-* bin/checksums.txt)
-if gh release view "$NEW_VERSION" >/dev/null 2>&1; then
-  gh release upload "$NEW_VERSION" "${assets[@]}" --clobber
-else
-  release_flags=(--latest=false)
-  if [[ "$CHANNEL" == rc ]]; then
-    release_flags+=(--prerelease)
-  else
-    # Tags alone don't tell us whether a newer stable release was published.
-    # Look across all pages, including when no stable release exists yet.
-    published=$(gh api 'repos/{owner}/{repo}/releases?per_page=100' --paginate --jq '
-      .[] | select(.draft == false and .prerelease == false)
-      | .tag_name | select(test("^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))
-    ')
-    highest=$(printf '%s\n' "$NEW_VERSION" "$published" | LC_ALL=C sort -V | tail -n 1)
-    if [[ "$highest" == "$NEW_VERSION" ]]; then
-      release_flags=(--latest)
+# A failed lookup is not a missing release. The paginated list includes drafts
+# for this workflow's write token and also supplies the stable release history.
+releases=$(gh api 'repos/{owner}/{repo}/releases?per_page=100' --paginate --jq '
+  .[] | [.tag_name, .draft, .prerelease] | @tsv
+')
+release_is_draft=false
+published_stable=()
+stable_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+while IFS=$'\t' read -r tag draft prerelease; do
+  if [[ "$tag" == "$NEW_VERSION" ]]; then
+    if [[ "$draft" == false ]]; then
+      gh release upload "$NEW_VERSION" "${assets[@]}" --clobber
+      exit 0
     fi
+    release_is_draft=true
+  elif [[ "$CHANNEL" == stable && "$draft" == false && "$prerelease" == false && $tag =~ $stable_pattern ]]; then
+    published_stable+=("$tag")
   fi
+done <<< "$releases"
+
+prerelease=false
+latest=false
+if [[ "$CHANNEL" == rc ]]; then
+  prerelease=true
+else
+  # A newer tag alone does not disqualify this version from being latest.
+  highest=$(printf '%s\n' "$NEW_VERSION" "${published_stable[@]}" | LC_ALL=C sort -V | tail -n 1)
+  if [[ "$highest" == "$NEW_VERSION" ]]; then
+    latest=true
+  fi
+fi
+release_flags=("--latest=$latest" "--prerelease=$prerelease")
+if [[ "$release_is_draft" == true ]]; then
+  gh release upload "$NEW_VERSION" "${assets[@]}" --clobber
+  gh release edit "$NEW_VERSION" --draft=false "${release_flags[@]}"
+else
   gh release create "$NEW_VERSION" "${assets[@]}" \
     --verify-tag "${release_flags[@]}" \
     --title "$NEW_VERSION" --notes "Release $NEW_VERSION"

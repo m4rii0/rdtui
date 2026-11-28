@@ -19,9 +19,8 @@ type Manager struct {
 	mu              sync.Mutex
 	client          *http.Client
 	downloads       map[string]*downloadState
+	active          map[string]context.CancelFunc
 	nextID          atomic.Uint64
-	ctx             context.Context
-	cancel          context.CancelFunc
 	wg              sync.WaitGroup
 	closing         bool
 	done            chan struct{}
@@ -31,16 +30,13 @@ type Manager struct {
 type downloadState struct {
 	mu       sync.RWMutex
 	download models.ManagedDownload
-	cancel   context.CancelFunc
 }
 
 func NewManager() *Manager {
-	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		client:    &http.Client{Timeout: 0},
 		downloads: map[string]*downloadState{},
-		ctx:       ctx,
-		cancel:    cancel,
+		active:    map[string]context.CancelFunc{},
 		done:      make(chan struct{}),
 	}
 }
@@ -70,7 +66,6 @@ func (m *Manager) StartDownload(transferCtx context.Context, req models.ManagedD
 			Directory: req.Dir,
 			FilePath:  filepath.Join(req.Dir, req.Filename),
 		},
-		cancel: cancel,
 	}
 
 	if m.beforeAdmission != nil {
@@ -87,11 +82,15 @@ func (m *Manager) StartDownload(transferCtx context.Context, req models.ManagedD
 		return models.ManagedDownload{}, err
 	}
 	m.downloads[gid] = state
-	workerDone := make(chan struct{})
+	m.active[gid] = cancel
 	// Registration shares the admission lock with the shutdown transition.
 	m.wg.Go(func() {
-		defer close(workerDone)
-		defer cancel()
+		defer func() {
+			cancel()
+			m.mu.Lock()
+			delete(m.active, gid)
+			m.mu.Unlock()
+		}()
 		if err := m.runDownload(ctx, state, req.Replace); err != nil {
 			state.fail(err)
 			return
@@ -101,13 +100,6 @@ func (m *Manager) StartDownload(transferCtx context.Context, req models.ManagedD
 			d.DownloadSpeed = 0
 			d.Status = models.ManagedDownloadStatusComplete
 		})
-	})
-	m.wg.Go(func() {
-		select {
-		case <-m.ctx.Done():
-			cancel()
-		case <-workerDone:
-		}
 	})
 
 	return state.snapshot(), nil
@@ -127,7 +119,11 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 	if !m.closing {
 		m.closing = true
-		m.cancel()
+		// Cancel synchronously: a worker may be between destination metadata
+		// preparation and the final publication syscall.
+		for _, cancel := range m.active {
+			cancel()
+		}
 		go func() {
 			m.wg.Wait()
 			close(m.done)
@@ -210,9 +206,6 @@ func (m *Manager) runDownload(ctx context.Context, state *downloadState, replace
 			}
 			if resp.ContentLength >= 0 && state.snapshot().CompletedLength != resp.ContentLength {
 				return fmt.Errorf("download length differs from Content-Length %d", resp.ContentLength)
-			}
-			if err := m.ctx.Err(); err != nil {
-				return err
 			}
 			return dest.Publish(ctx)
 		}

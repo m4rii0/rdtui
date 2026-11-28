@@ -53,7 +53,9 @@ func (e *CredentialLoadError) Error() string {
 }
 func (e *CredentialLoadError) Unwrap() error { return e.Err }
 
-var errSessionReplaced = errors.New("session replaced")
+// ErrSessionReplaced means a newer session superseded an in-flight login.
+var ErrSessionReplaced = errors.New("session replaced")
+
 var errDeviceAccessExpired = errors.New("device access token expired before use")
 
 type refreshCall struct {
@@ -213,7 +215,7 @@ func (m *Manager) currentSession(ctx context.Context) (models.AuthSession, error
 		case <-m.deps.Root.Done():
 			return models.AuthSession{}, m.deps.Root.Err()
 		case <-call.done:
-			if errors.Is(call.err, errSessionReplaced) {
+			if errors.Is(call.err, ErrSessionReplaced) {
 				continue
 			}
 			if call.err != nil {
@@ -240,7 +242,7 @@ func (m *Manager) refreshDevice(ctx context.Context, generation uint64) error {
 	m.mu.Lock()
 	if m.generation != generation {
 		m.mu.Unlock()
-		return errSessionReplaced
+		return ErrSessionReplaced
 	}
 	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
@@ -263,7 +265,7 @@ func (m *Manager) refreshDevice(ctx context.Context, generation uint64) error {
 		m.mu.Lock()
 		if m.generation != generation {
 			m.mu.Unlock()
-			return errSessionReplaced
+			return ErrSessionReplaced
 		}
 		m.pending = new(refreshed)
 		m.session.Token = ""
@@ -293,7 +295,7 @@ func (m *Manager) refreshDevice(ctx context.Context, generation uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.generation != generation {
-		return errSessionReplaced
+		return ErrSessionReplaced
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -308,7 +310,7 @@ func (m *Manager) deviceFailure(generation uint64, err error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.generation != generation {
-		return errSessionReplaced
+		return ErrSessionReplaced
 	}
 	if deviceRejected(err) {
 		m.replaceLocked()

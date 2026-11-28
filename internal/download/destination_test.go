@@ -1,6 +1,7 @@
 package download
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -53,5 +54,59 @@ func TestConcurrentCreateOnlyPublicationHasOneWinner(t *testing.T) {
 	b, err := os.ReadFile(final)
 	if err != nil || winner == "" || string(b) != winner {
 		t.Fatalf("winner=%q, contents=%q, err=%v", winner, b, err)
+	}
+}
+
+type cancelAtPublication struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (c *cancelAtPublication) Err() error {
+	c.checks++
+	if c.checks == 2 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestPublicationRechecksCancellationBeforeChangingName(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		replace, existing bool
+	}{
+		{name: "create"},
+		{name: "replace absent", replace: true},
+		{name: "replace existing", replace: true, existing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			final := filepath.Join(t.TempDir(), "file")
+			if tc.existing {
+				if err := os.WriteFile(final, []byte("old"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dest, err := StageDestination(final, tc.replace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = dest.Cleanup() })
+			if err := os.WriteFile(dest.Path(), []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if err := dest.Publish(&cancelAtPublication{Context: ctx, cancel: cancel}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("publish = %v, want canceled", err)
+			}
+			got, err := os.ReadFile(final)
+			if tc.existing && (err != nil || string(got) != "old") {
+				t.Fatalf("replacement after cancellation: %q, %v", got, err)
+			}
+			if !tc.existing && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("creation after cancellation: %q, %v", got, err)
+			}
+		})
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"charm.land/bubbles/v2/progress"
 	tea "charm.land/bubbletea/v2"
 	"github.com/m4rii0/rdtui/internal/app"
+	"github.com/m4rii0/rdtui/internal/download"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
@@ -24,26 +25,27 @@ type DesktopService interface {
 }
 
 type downloadsModel struct {
-	downloads         DownloadService
-	desktop           DesktopService
-	prepareDownload   func(context.Context, models.DownloadTarget) (app.PreparedDownload, error)
-	bulkQueue         BulkQueueService
-	queuePoll         asyncRequest
-	downloadPoll      asyncRequest
-	admission         asyncRequest
-	admissionErr      error
-	downloadRef       app.DownloadRef
-	deleteDownloadRef app.DownloadRef
-	queueGeneration   uint64
-	progress          progress.Model
-	targets           targetPickerState
-	pendingDownload   *pendingDownloadState
-	showURL           string
-	download          *models.ManagedDownload
-	downloadTorrentID string
-	observationFailed bool
-	observationPaused bool
-	bulk              *bulkDownloadState
+	downloads          DownloadService
+	desktop            DesktopService
+	prepareDownload    func(context.Context, models.DownloadTarget) (app.PreparedDownload, error)
+	bulkQueue          BulkQueueService
+	queuePoll          asyncRequest
+	downloadPoll       asyncRequest
+	admission          asyncRequest
+	admissionErr       error
+	downloadRef        app.DownloadRef
+	downloadBackendErr error
+	deleteDownloadRef  app.DownloadRef
+	queueGeneration    uint64
+	progress           progress.Model
+	targets            targetPickerState
+	pendingDownload    *pendingDownloadState
+	showURL            string
+	download           *models.ManagedDownload
+	downloadTorrentID  string
+	observationFailed  bool
+	observationPaused  bool
+	bulk               *bulkDownloadState
 }
 
 func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -188,13 +190,17 @@ func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		d.download = new(msg.download)
 		d.observationFailed = false
-		if msg.err != nil || d.download.IsError() {
-			m.status = "Managed download failed"
+		if d.download.IsComplete() {
+			d.downloadBackendErr = nil
+			if errors.Is(msg.err, download.ErrBackendLost) {
+				d.downloadBackendErr = msg.err
+			}
+			m.status = "Download complete"
 			m.errText = ""
 			return *m, nil
 		}
-		if d.download.IsComplete() {
-			m.status = "Download complete"
+		if msg.err != nil || d.download.IsError() {
+			m.status = "Managed download failed"
 			m.errText = ""
 			return *m, nil
 		}
@@ -222,6 +228,7 @@ func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 func (d *downloadsModel) showTransfer(ref app.DownloadRef, transfer models.ManagedDownload) {
 	if d.downloadRef != ref {
 		d.downloadTorrentID = ""
+		d.downloadBackendErr = nil
 	}
 	d.downloadRef, d.download = ref, new(transfer)
 }

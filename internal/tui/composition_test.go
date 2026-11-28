@@ -14,7 +14,7 @@ import (
 )
 
 func TestCompositionRoutesAuthenticationRequired(t *testing.T) {
-	err := errors.Join(auth.ErrNoValidCredentials, &realdebrid.APIError{StatusCode: 401})
+	err := errors.Join(auth.ErrNoValidCredentials, &realdebrid.APIError{StatusCode: 401, Message: "provider response details"})
 	for name, msg := range map[string]tea.Msg{
 		"list":         torrentsMsg{err: err},
 		"detail":       detailMsg{id: "id", err: err},
@@ -38,6 +38,9 @@ func TestCompositionRoutesAuthenticationRequired(t *testing.T) {
 			got := updated.(Model)
 			if got.mode != modeAuthChoice || got.session != nil || got.loading {
 				t.Fatalf("not routed to authentication: %s, %+v", got.mode, got.session)
+			}
+			if got.errText != "Authentication required" {
+				t.Fatalf("authentication prompt exposed provider details: %q", got.errText)
 			}
 		})
 	}

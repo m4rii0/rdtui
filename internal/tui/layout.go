@@ -23,6 +23,9 @@ func renderFeedback(m Model, width int) string {
 	if m.errText != "" {
 		return oneLine(errorStyle.Render("✗ "+m.errText), width)
 	}
+	if issue := m.activityIssue(); issue != "" {
+		return oneLine(errorStyle.Render("✗ "+issue), width)
+	}
 	if m.flash.message != "" {
 		return oneLine(renderFlash(m), width)
 	}
@@ -53,6 +56,8 @@ func renderCompactMain(m Model) string {
 	switch {
 	case m.mode == modeDetail && m.detail != nil:
 		lines = append(lines, statusLabelForSearch(m.detail.Status)+" "+m.detail.Filename)
+	case m.mode == modeDownload && m.standaloneStarting():
+		lines = append(lines, "Starting download")
 	case m.mode == modeDownload && m.download != nil:
 		lines = append(lines, string(m.download.Status)+" "+m.download.Filename)
 	case m.mode == modeBulkDownload:

@@ -221,8 +221,12 @@ func renderSelectFilesPopup(m Model) string {
 		lines = append(lines, fmt.Sprintf("%s%s %s (%s)", cursor, marker, file.Path, humanBytes(file.Bytes)))
 	}
 
-	content := strings.Join(lines, "\n")
-	content += "\n\n" + popupShortcutFooter(m)
+	if m.pickerCheck.InFlight {
+		lines = append(lines, "", mutedStyle.Render("Checking source torrent..."))
+	} else if m.errText != "" {
+		lines = append(lines, "", errorStyle.Render(m.errText))
+	}
+	content := strings.Join(lines, "\n") + "\n\n" + popupShortcutFooter(m)
 	return popupBox(title, content, innerW, false)
 }
 
@@ -303,6 +307,11 @@ func renderTargetPickerPopup(m Model) string {
 			label = fmt.Sprintf("%s (%s)", label, item.FilePath)
 		}
 		lines = append(lines, prefix+truncateLine(label, innerW-4))
+	}
+	if m.pickerCheck.InFlight {
+		lines = append(lines, "", mutedStyle.Render("Checking source torrent..."))
+	} else if m.errText != "" {
+		lines = append(lines, "", errorStyle.Render(m.errText))
 	}
 	lines = append(lines, "", popupShortcutFooter(m))
 	return popupBox(title, strings.Join(lines, "\n"), innerW, false)

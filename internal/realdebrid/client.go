@@ -47,9 +47,8 @@ type Client struct {
 }
 
 type ErrorResponse struct {
-	Error       string `json:"error"`
-	ErrorCode   int    `json:"error_code,omitzero"`
-	Description string `json:"error_description,omitempty"`
+	Error     string `json:"error"`
+	ErrorCode int    `json:"error_code,omitzero"`
 }
 
 // APIError describes an unsuccessful API response, including its HTTP status.
@@ -261,8 +260,8 @@ func (c *Client) AddTorrentPath(ctx context.Context, path string) (models.AddTor
 	if err != nil {
 		return models.AddTorrentResult{}, fmt.Errorf("open torrent %s: %w", path, err)
 	}
-	defer func() { _ = file.Close() }()
 	data, err := readTorrent(file)
+	_ = file.Close()
 	if err != nil {
 		return models.AddTorrentResult{}, fmt.Errorf("read torrent %s: %w", path, err)
 	}
@@ -370,8 +369,8 @@ func (c *Client) PollDeviceCredentials(ctx context.Context, clientID, deviceCode
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		apiErr, detail := readProviderError(resp)
-		if deviceAuthorizationPending(resp.StatusCode, detail) {
+		apiErr, body := readProviderError(resp)
+		if deviceAuthorizationPending(apiErr, body) {
 			return "", "", ErrAuthorizationPending
 		}
 		return "", "", apiErr
@@ -393,16 +392,34 @@ func (c *Client) PollDeviceCredentials(ctx context.Context, clientID, deviceCode
 // waiting, but does not specify its body. Keep the legacy bare denied and
 // not-found replies for this polling endpoint; an explicit refusal, expiry,
 // rate limit, or non-JSON response does not ask the caller to keep polling.
-func deviceAuthorizationPending(status int, detail *ErrorResponse) bool {
-	if detail == nil || (status != http.StatusBadRequest && status != http.StatusForbidden && status != http.StatusNotFound) {
+func deviceAuthorizationPending(apiErr *APIError, body []byte) bool {
+	status := apiErr.StatusCode
+	if body == nil || (status != http.StatusBadRequest && status != http.StatusForbidden && status != http.StatusNotFound) {
 		return false
 	}
-	switch strings.ToLower(detail.Error) {
+	switch strings.ToLower(strings.TrimSpace(apiErr.Message)) {
 	case "authorization_pending", "authorization pending", "pending":
 		return true
 	case "access_denied", "access denied", "permission_denied", "permission denied":
-		return detail.ErrorCode == 0 && detail.Description == ""
-	case "user_denied", "authorization_declined", "expired_token", "invalid_grant", "slow_down":
+		// A generic denial can mean the user has not authorized this flow yet.
+		// Only recognize explicit pending descriptions, not arbitrary text that
+		// mentions "pending" while reporting a refusal, expiry, or throttle.
+		var detail struct {
+			Description string `json:"error_description"`
+		}
+		if json.Unmarshal(body, &detail) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimRight(strings.TrimSpace(detail.Description), ".!")) {
+		case "":
+			return apiErr.Code == 0
+		case "authorization_pending", "authorization pending", "authorization still pending",
+			"authorization is pending", "authorization is still pending":
+			return true
+		}
+		return false
+	case "user_denied", "user denied", "authorization_declined", "authorization declined",
+		"expired_token", "expired token", "invalid_grant", "invalid grant", "slow_down", "slow down":
 		return false
 	}
 	return status == http.StatusNotFound
@@ -577,7 +594,9 @@ func readAPIError(resp *http.Response) *APIError {
 	return apiErr
 }
 
-func readProviderError(resp *http.Response) (*APIError, *ErrorResponse) {
+// readProviderError returns the body for further inspection only when it is
+// a valid provider error object. REST callers ignore OAuth-only fields.
+func readProviderError(resp *http.Response) (*APIError, []byte) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes+1))
 	if err != nil {
 		return &APIError{StatusCode: resp.StatusCode, Message: "failed to read error body"}, nil
@@ -588,9 +607,9 @@ func readProviderError(resp *http.Response) (*APIError, *ErrorResponse) {
 	var apiErr *ErrorResponse
 	if json.Unmarshal(body, &apiErr) == nil && apiErr != nil {
 		if apiErr.Error != "" {
-			return &APIError{StatusCode: resp.StatusCode, Message: apiErr.Error, Code: apiErr.ErrorCode}, apiErr
+			return &APIError{StatusCode: resp.StatusCode, Message: apiErr.Error, Code: apiErr.ErrorCode}, body
 		}
-		return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body)), Code: apiErr.ErrorCode}, apiErr
+		return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body)), Code: apiErr.ErrorCode}, body
 	}
 	return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}, nil
 }

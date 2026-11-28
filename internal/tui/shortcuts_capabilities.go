@@ -71,11 +71,11 @@ func (m Model) canReadyActionsFromDetail() bool {
 }
 
 func (m Model) canOpenManagedDownloadFile() bool {
-	return m.download != nil && m.download.IsComplete() && m.download.FilePath != ""
+	return !m.standaloneStarting() && m.download != nil && m.download.IsComplete() && m.download.FilePath != ""
 }
 
 func (m Model) canDeleteManagedDownloadTorrent() bool {
-	return m.download != nil && m.download.IsComplete() && m.downloadRef.GID != "" && m.downloadTorrentID != ""
+	return !m.standaloneStarting() && m.download != nil && m.download.IsComplete() && m.downloadRef.GID != "" && m.downloadTorrentID != ""
 }
 
 func (m Model) canBulkDownloadSelection() bool {

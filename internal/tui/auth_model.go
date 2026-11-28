@@ -20,7 +20,7 @@ type AuthService interface {
 }
 
 // AuthState reads the session owner's current state, not the UI's older display
-// snapshot. It authorizes navigation on delayed request/queue failures.
+// snapshot. It resolves delayed authentication results and rejections.
 type AuthState interface {
 	Snapshot() models.AuthSession
 }
@@ -32,12 +32,19 @@ type authModel struct {
 	session        *models.AuthSession
 	deviceCode     *models.DeviceCode
 	retryBootstrap bool
+	retryDevice    bool
 }
+
+const unsavedCredentials = "Credentials have not been saved"
 
 func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case bootstrapMsg:
+		if errors.Is(msg.err, auth.ErrSessionReplaced) {
+			return a.sessionSuperseded(m)
+		}
 		a.auth.invalidate()
+		retrying := a.retryBootstrap
 		a.retryBootstrap = false
 		m.loading = false
 		if msg.err == nil {
@@ -45,16 +52,24 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 		}
 		m.mode = modeAuthChoice
 		m.status = "Choose an authentication method"
-		if errors.Is(msg.err, auth.ErrNoValidCredentials) {
+		switch {
+		case errors.Is(msg.err, auth.ErrNoValidCredentials):
 			m.errText = ""
-		} else {
-			m.errText = msg.err.Error()
+		default:
+			m.errText = "Could not restore saved credentials"
 			if _, ok := errors.AsType[*auth.CredentialPersistenceError](msg.err); ok {
+				m.errText = unsavedCredentials
 				a.retryBootstrap = true
 				m.status = "Retry saving credentials with r or enter"
+			} else if retrying {
+				a.retryBootstrap = true
+				m.status = "Retry restoring credentials with r or enter"
 			}
 		}
 	case authMsg:
+		if errors.Is(msg.err, auth.ErrSessionReplaced) {
+			return a.sessionSuperseded(m)
+		}
 		a.auth.invalidate()
 		m.loading = false
 		if msg.err != nil {
@@ -68,8 +83,9 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 		return m.sessionAvailable(msg.session)
 	case deviceStartMsg:
 		m.loading = false
+		a.retryDevice = false
 		if msg.err != nil {
-			m.errText = msg.err.Error()
+			m.errText = "Could not start device authentication"
 			m.mode = modeAuthChoice
 			return nil
 		}
@@ -83,11 +99,19 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 			a.auth.invalidate()
 			return m.sessionAvailable(msg.session)
 		}
+		if errors.Is(msg.err, auth.ErrSessionReplaced) {
+			return a.sessionSuperseded(m)
+		}
 		if _, ok := errors.AsType[*auth.CredentialPersistenceError](msg.err); ok {
-			// Retain the flow identity: r/enter retries the manager's pending
-			// save, not browser authorization or another OAuth exchange.
-			m.errText = msg.err.Error()
+			// The manager retains this validated candidate and retries the
+			// save before using OAuth to renew expired access.
+			a.retryDevice = true
+			m.errText = unsavedCredentials
 			m.status = "Retry saving credentials with r or enter"
+			return nil
+		}
+		if a.retryDevice && a.deviceCode != nil && !errors.Is(msg.err, auth.ErrNoValidCredentials) {
+			m.errText = "Could not finish device authentication; retry with r or enter"
 			return nil
 		}
 		if errors.Is(msg.err, realdebrid.ErrAuthorizationPending) {
@@ -96,10 +120,11 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 			}
 			m.errText = "device code expired"
 		} else {
-			m.errText = msg.err.Error()
+			m.errText = "Device authentication failed"
 		}
 		m.mode = modeAuthChoice
 		a.deviceCode = nil
+		a.retryDevice = false
 	case devicePollTickMsg:
 		if a.auth.current(msg.request) && !a.auth.InFlight && a.deviceCode != nil && m.mode == modeDeviceAuth {
 			return m.pollDevice()
@@ -108,8 +133,28 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 	return nil
 }
 
+func (a *authModel) sessionSuperseded(m *Model) tea.Cmd {
+	a.auth.invalidate()
+	m.loading = false
+	if a.authState != nil {
+		session := a.authState.Snapshot()
+		switch session.Method {
+		case models.AuthMethodToken, models.AuthMethodDevice:
+			return m.sessionAvailable(&session)
+		}
+	}
+	a.session, a.deviceCode = nil, nil
+	a.retryBootstrap, a.retryDevice = false, false
+	m.mode = modeAuthChoice
+	m.resetInput()
+	m.status = "Choose an authentication method"
+	m.errText = "Session changed; sign in again"
+	return nil
+}
+
 func (m *Model) sessionAvailable(session *models.AuthSession) tea.Cmd {
 	m.session, m.deviceCode = session, nil
+	m.retryBootstrap, m.retryDevice = false, false
 	m.observationPaused = false
 	m.mode = modeMain
 	m.resetInput()

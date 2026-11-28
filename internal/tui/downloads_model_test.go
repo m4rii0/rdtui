@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/m4rii0/rdtui/internal/app"
+	"github.com/m4rii0/rdtui/internal/download"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
@@ -98,15 +99,22 @@ func TestEarlierDeleteReplyRetainsNewTransferSource(t *testing.T) {
 	m.mode = modeMain
 	m.showTransfer(first, models.ManagedDownload{GID: first.GID, Status: models.ManagedDownloadStatusComplete})
 	m.downloadTorrentID = "A"
-	starting, start := m.Update(resolvedDownloadMsg{torrentID: "B", prepared: app.PreparedDownload{Filename: "new"}})
-	m, _ = uxRune(starting.(Model), 'a')
+	m, _ = uxRune(m, 'a')
 	m, _ = uxRune(m, 'x')
 	m, deleteA := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	if deleteA == nil {
-		t.Fatal("missing delete command for A during B's admission")
+		t.Fatal("missing delete command for A")
 	}
 	reply := deleteA()
-	started, poll := m.Update(start())
+	// Leave the delete dialog before the reply is delivered. Activity targets
+	// the new admission once B starts, not the now-hidden transfer A.
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.mode != modeMain {
+		t.Fatalf("could not return to the list while A's delete reply was pending: %v", m.mode)
+	}
+	starting, start := m.Update(resolvedDownloadMsg{torrentID: "B", prepared: app.PreparedDownload{Filename: "new"}})
+	started, poll := starting.Update(start())
 	completed, _ := started.Update(poll())
 	updated, _ := completed.Update(reply)
 	m = updated.(Model)
@@ -248,6 +256,47 @@ func TestManagedDownloadStatusMsgMarksCompletion(t *testing.T) {
 	}
 	if m.status != "Download complete" {
 		t.Fatalf("status = %q", m.status)
+	}
+}
+
+func TestPublishedDownloadStaysCompleteWhenBackendIsLost(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.width, m.height = modeDownload, 100, 20
+	m.showTransfer(app.DownloadRef{Generation: 1, GID: "file"}, models.ManagedDownload{
+		Filename: "file.zip", Status: models.ManagedDownloadStatusActive,
+	})
+	complete := *m.download
+	complete.Status = models.ManagedDownloadStatusComplete
+	updated, poll := m.Update(currentDownloadResult(m, complete, download.ErrBackendLost))
+	m = updated.(Model)
+	view := renderView(m)
+	if poll != nil || !m.download.IsComplete() || m.status != "Download complete" ||
+		!strings.Contains(view, "download backend terminated") || strings.Contains(view, "Managed download failed") {
+		t.Fatalf("completion and backend outage were not reported independently: %s", view)
+	}
+}
+
+func TestNewDownloadReturnsToScreenItOpenedFrom(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.returnMode = modeDetail, modeDetail
+	_, request := m.admission.begin(m.runtime.Context())
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.mode != modeMain {
+		t.Fatalf("fixture did not leave detail: %s", m.mode)
+	}
+	next, _ := m.Update(featureResultMsg{feature: admissionFeature, request: request, msg: managedDownloadMsg{
+		ref: app.DownloadRef{Generation: 1, GID: "file"},
+		result: models.ManagedDownloadStart{Download: models.ManagedDownload{
+			Filename: "file.zip", Status: models.ManagedDownloadStatusComplete,
+		}},
+	}})
+	m = next.(Model)
+	if m.mode != modeDownload {
+		t.Fatalf("admitted transfer did not open: %s", m.mode)
+	}
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.mode != modeMain {
+		t.Fatalf("escape returned to %s, want the list", m.mode)
 	}
 }
 

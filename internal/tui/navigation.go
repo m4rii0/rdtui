@@ -122,13 +122,19 @@ func (m *Model) modeBelowQuit() mode {
 }
 
 func (m *Model) showDownloadScreen(screen mode) {
-	switch m.modeBelowQuit() {
-	case modeMain, modeDetail, modeDownload, modeBulkDownload:
-		if m.mode == modeQuitConfirm {
-			m.quitReturnMode = screen
-		} else {
-			m.mode = screen
-		}
+	origin := m.modeBelowQuit()
+	switch origin {
+	case modeMain, modeDetail:
+		m.transferReturnMode = origin
+	case modeDownload, modeBulkDownload:
+		// Switching between transfer screens keeps the originating workbench.
+	default:
+		return
+	}
+	if m.mode == modeQuitConfirm {
+		m.quitReturnMode = screen
+	} else {
+		m.mode = screen
 	}
 }
 

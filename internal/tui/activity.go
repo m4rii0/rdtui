@@ -10,6 +10,23 @@ import (
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
+func (m Model) standaloneStarting() bool {
+	return m.admission.InFlight && !m.bulk.ownsAdmission()
+}
+
+func (m Model) activityMode() mode {
+	if m.standaloneStarting() {
+		return modeDownload
+	}
+	if m.activityIsQueue() {
+		return modeBulkDownload
+	}
+	if m.download != nil {
+		return modeDownload
+	}
+	return ""
+}
+
 func (m Model) activityIsQueue() bool {
 	b := m.bulk
 	if b == nil || (!b.Starting && b.QueueID == 0) {
@@ -43,9 +60,8 @@ func renderActivity(m Model, width int) string {
 		prefix = "a activity · "
 	}
 	text := "No active download"
-	if m.admission.InFlight && !m.bulk.ownsAdmission() {
-		text = "Starting download"
-	} else if m.activityIsQueue() {
+	switch m.activityMode() {
+	case modeBulkDownload:
 		b := m.bulk
 		s := b.Snapshot
 		switch {
@@ -53,7 +69,11 @@ func renderActivity(m Model, width int) string {
 			text = "Queue starting"
 		case s.Finished:
 			ok, failed, skipped := b.resultCounts()
-			text = "Queue finished · " + bulkSummaryLine(ok, failed, skipped)
+			state := "Queue finished"
+			if s.StopErr != nil {
+				state = "Queue stopped"
+			}
+			text = state + " · " + bulkSummaryLine(ok, failed, skipped)
 			if canceled := b.canceledCount(); canceled > 0 {
 				text += fmt.Sprintf(" · %d canceled", canceled)
 			}
@@ -68,7 +88,12 @@ func renderActivity(m Model, width int) string {
 		default:
 			text = "Queue waiting"
 		}
-	} else if d := m.download; d != nil {
+	case modeDownload:
+		if m.standaloneStarting() {
+			text = "Starting download"
+			break
+		}
+		d := m.download
 		text = activityDownloadStats(d.Status, d.Progress(), d.DownloadSpeed, d.TotalLength) + " · " + d.Filename
 		if m.observationFailed && !d.IsTerminal() {
 			text = "Status unavailable; retrying · " + text
@@ -89,18 +114,28 @@ func activityDownloadStats(status models.ManagedDownloadStatus, pct float64, spe
 }
 
 func (m Model) openActivity() (tea.Model, tea.Cmd) {
-	target := modeDownload
-	if m.activityIsQueue() {
-		target = modeBulkDownload
-	} else if m.download == nil {
-		return m, nil
+	if target := m.activityMode(); target != "" {
+		m.showDownloadScreen(target)
 	}
-	if m.mode == target {
-		return m, nil
-	}
-	m.activityReturnMode = m.mode
-	m.mode = target
 	return m, nil
+}
+
+func (m Model) activityIssue() string {
+	screen := m.mode
+	if screen != modeBulkDownload && screen != modeDownload {
+		screen = m.activityMode()
+	}
+	switch screen {
+	case modeBulkDownload:
+		if m.bulk != nil && m.bulk.Snapshot.StopErr != nil {
+			return "Queue stopped: " + m.bulk.Snapshot.StopErr.Error()
+		}
+	case modeDownload:
+		if !m.standaloneStarting() && m.download != nil && m.download.IsComplete() && m.downloadBackendErr != nil {
+			return m.downloadBackendErr.Error()
+		}
+	}
+	return ""
 }
 
 func activityFooter(m Model, width int) string {

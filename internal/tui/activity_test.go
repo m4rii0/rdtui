@@ -120,6 +120,47 @@ func TestActivityNavigation(t *testing.T) {
 	}
 }
 
+func TestActivityOpensStandaloneAdmissionBeforeSnapshot(t *testing.T) {
+	for _, previousQueue := range []bool{false, true} {
+		m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+		m.mode = modeDetail
+		if previousQueue {
+			m.bulk = &bulkDownloadState{QueueID: 1, Snapshot: app.QueueSnapshot{ID: 1, Finished: true}}
+		}
+		_, _ = m.admission.begin(m.runtime.Context())
+		m, cmd := uxRune(m, 'a')
+		if m.mode != modeDownload || cmd != nil {
+			t.Fatalf("activity during admission (previous queue %t) opened %s", previousQueue, m.mode)
+		}
+		if view := ansi.Strip(renderView(m)); !strings.Contains(view, "Starting download") {
+			t.Fatalf("admission is not visible: %s", view)
+		}
+		m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+		if m.mode != modeDetail {
+			t.Fatalf("escape from admission returned to %s instead of detail", m.mode)
+		}
+	}
+}
+
+func TestActivityReportsQueueStopAlongsideCompletedItems(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.width, m.height = modeMain, 100, 20
+	m.bulk = &bulkDownloadState{QueueID: 1}
+	snapshot := app.QueueSnapshot{ID: 1, CurrentIndex: 0, Finished: true, StopErr: errors.New("download backend terminated"),
+		Items: []app.QueueItemSnapshot{{Outcome: &app.ItemOutcome{Kind: app.OutcomeSuccess}}}}
+	updated, _ := m.Update(bulkSnapshotMsg{queueID: 1, request: requestID{m.queuePoll.Generation}, snapshot: snapshot})
+	m = updated.(Model)
+	for _, mode := range []mode{modeMain, modeBulkDownload} {
+		m.mode = mode
+		view := ansi.Strip(renderView(m))
+		for _, want := range []string{"Queue stopped", "1 complete", "download backend terminated"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("%s does not report %q: %s", mode, want, view)
+			}
+		}
+	}
+}
+
 func TestActivityFooterPriority(t *testing.T) {
 	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
 	m.mode = modeMain

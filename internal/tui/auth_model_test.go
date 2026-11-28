@@ -128,9 +128,16 @@ func TestPrivateTokenEntryAndDiagnostics(t *testing.T) {
 	}
 }
 
+type authSnapshot models.AuthSession
+
+func (snapshot authSnapshot) Snapshot() models.AuthSession { return models.AuthSession(snapshot) }
+
 func TestSessionRecoveryObservesStandaloneTransfer(t *testing.T) {
-	session := &models.AuthSession{User: models.User{Username: "replacement"}}
-	for _, login := range []tea.Msg{bootstrapMsg{session: session}, authMsg{session: session}, devicePollMsg{session: session}} {
+	session := &models.AuthSession{Method: models.AuthMethodToken, User: models.User{Username: "replacement"}}
+	for _, login := range []tea.Msg{
+		bootstrapMsg{session: session}, authMsg{session: session}, devicePollMsg{session: session},
+		bootstrapMsg{err: auth.ErrSessionReplaced}, authMsg{err: auth.ErrSessionReplaced}, devicePollMsg{err: auth.ErrSessionReplaced},
+	} {
 		ref := app.DownloadRef{Generation: 3, GID: "active"}
 		transfer := models.ManagedDownload{GID: ref.GID, Filename: "movie", Status: models.ManagedDownloadStatusActive}
 		downloads := &downloadOnlyFake{ref: ref, current: app.DownloadSnapshot{Ref: ref, Download: transfer}}
@@ -143,9 +150,47 @@ func TestSessionRecoveryObservesStandaloneTransfer(t *testing.T) {
 		if m.mode != modeAuthChoice || m.downloadPoll.InFlight {
 			t.Fatal("rejection did not suspend observation")
 		}
+		m.authState = authSnapshot(*session)
 		m = applySessionRefresh(t, m, login)
 		if !m.download.IsComplete() || m.downloadRef != ref || downloads.prepared != (app.PreparedDownload{}) {
 			t.Fatalf("%T did not observe completion of the retained transfer", login)
+		}
+	}
+}
+
+func TestSupersededLoginWithoutActiveSessionPromptsAgain(t *testing.T) {
+	m := NewModel(Dependencies{
+		Runtime: newTestRuntime(t), AuthState: authSnapshot{Method: models.AuthMethodNone},
+	})
+	m.mode = modeAuthChoice
+	m, _ = uxRune(m, 't')
+	m.input.SetValue("stale private credential")
+	m.session = &models.AuthSession{Method: models.AuthMethodToken}
+	m.loading = true
+	updated, cmd := m.Update(authMsg{err: auth.ErrSessionReplaced})
+	m = updated.(Model)
+	if cmd != nil || m.mode != modeAuthChoice || m.loading || m.session != nil || m.input.Value() != "" || m.errText == "" {
+		t.Fatalf("superseded login left stale state: mode=%s loading=%v session=%+v", m.mode, m.loading, m.session)
+	}
+}
+
+func TestAuthErrorsDoNotExposeCredentialDetails(t *testing.T) {
+	const echoedSecret = "echoed-credential"
+	cause := errors.New(echoedSecret)
+	saveErr := &auth.CredentialPersistenceError{Err: cause}
+	for _, failure := range []tea.Msg{
+		bootstrapMsg{err: &auth.CredentialLoadError{Err: cause}},
+		bootstrapMsg{err: cause},
+		bootstrapMsg{err: saveErr},
+		authMsg{err: saveErr},
+		deviceStartMsg{err: cause},
+		devicePollMsg{err: cause},
+		devicePollMsg{err: saveErr},
+	} {
+		m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+		updated, _ := m.Update(failure)
+		if got := updated.(Model).errText; got == "" || strings.Contains(got, echoedSecret) {
+			t.Errorf("%T exposed or hid the failure: %q", failure, got)
 		}
 	}
 }

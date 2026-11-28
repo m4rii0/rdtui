@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,8 +99,25 @@ func TestComposedRefreshRejectionRoutesToLogin(t *testing.T) {
 }
 
 func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	a := authApplication(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/user" {
+			if r.Header.Get("Authorization") == "Bearer obsolete" {
+				close(entered)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":"rejected obsolete credential"}`)
+				return
+			}
+			if r.Header.Get("Authorization") == "Bearer replacement" {
+				_, _ = io.WriteString(w, `{"username":"winner"}`)
+				return
+			}
 			_, _ = io.WriteString(w, `{"username":"fixture"}`)
 			return
 		}
@@ -134,13 +152,25 @@ func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
 	snapshot.Items[1].Outcome = &app.ItemOutcome{TorrentID: "b", Kind: app.OutcomeFailed, Err: oldErr}
 	snapshot.Finished = true
 	queue.snapshot = snapshot
+	done := make(chan tea.Msg, 1)
+	go func() { done <- authTokenCmd(t.Context(), a.Runtime, a.Auth, "obsolete")() }()
+	select {
+	case <-entered:
+	case msg := <-done:
+		t.Fatalf("candidate did not reach validation: %T", msg)
+	}
 	replacement, err := a.Auth.AuthenticateWithToken(t.Context(), "replacement", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.torrentService = &bulkFileSelectionTestService{}
-	m = applySessionRefresh(t, m, authMsg{session: replacement})
-	if m.mode != modeMain || !m.bulk.isFinished() || m.session == nil || a.Auth.Snapshot().Method != models.AuthMethodToken {
+	unblock()
+	loser := (<-done).(authMsg)
+	if !errors.Is(loser.err, auth.ErrSessionReplaced) || loser.session != nil {
+		t.Fatalf("late login did not report replacement: %+v", loser)
+	}
+	m = applySessionRefresh(t, m, loser)
+	if m.mode != modeMain || !m.bulk.isFinished() || m.session == nil || m.session.User.Username != "winner" {
 		t.Fatal("unseen historical rejection invalidated replacement session")
 	}
 	if outcome := m.bulk.Snapshot.Items[1].Outcome; outcome == nil || !errors.Is(outcome.Err, oldErr) {

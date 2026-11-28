@@ -3,12 +3,12 @@
 package aria2
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
-	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -33,20 +33,13 @@ func liveGroupMember(group, witness int) (int, error) {
 			return false, err
 		}
 		stat, err := os.ReadFile("/proc/" + name + "/stat")
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
 			return false, nil
 		}
 		if err != nil {
 			return false, err
 		}
-		// The process name is parenthesized and may itself contain ')'.
-		_, tail, ok := strings.CutLast(string(stat), ") ")
-		if !ok || len(tail) == 0 {
-			return false, fmt.Errorf("invalid process status for pid %d", pid)
-		}
-		// Orphaned descendants can stay zombies indefinitely if PID 1 does
-		// not reap them, but they can no longer touch the staged download.
-		return tail[0] != 'Z' && tail[0] != 'X', nil
+		return liveProcStat(pid, stat)
 	}
 	if witness != 0 {
 		if alive, err := memberAlive(witness, strconv.Itoa(witness)); err != nil || alive {
@@ -62,7 +55,7 @@ func liveGroupMember(group, witness int) (int, error) {
 		names, readErr := dir.Readdirnames(64)
 		for _, name := range names {
 			pid, err := strconv.Atoi(name)
-			if err != nil || pid == group {
+			if err != nil {
 				continue
 			}
 			if alive, err := memberAlive(pid, name); err != nil || alive {
@@ -76,4 +69,29 @@ func liveGroupMember(group, witness int) (int, error) {
 			return 0, readErr
 		}
 	}
+}
+
+func liveProcStat(pid int, stat []byte) (bool, error) {
+	// The process name is parenthesized and may itself contain ')'.
+	end := bytes.LastIndex(stat, []byte(") ")) + 2
+	if end < 2 || end == len(stat) {
+		return false, fmt.Errorf("invalid process status for pid %d", pid)
+	}
+	tail := stat[end:]
+	if tail[0] != 'Z' && tail[0] != 'X' {
+		return true, nil
+	}
+	// The leader may be a zombie even while other threads are alive. Only
+	// disregard it once it cannot do any work, regardless of when it is reaped.
+	field := 3 // state
+	for value := range bytes.FieldsSeq(tail) {
+		if field == 20 { // num_threads
+			if threads, err := strconv.Atoi(string(value)); err == nil && threads >= 0 {
+				return threads > 1, nil
+			}
+			break
+		}
+		field++
+	}
+	return false, fmt.Errorf("invalid thread count in process status for pid %d", pid)
 }

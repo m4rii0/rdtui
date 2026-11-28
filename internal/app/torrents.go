@@ -6,6 +6,9 @@ import (
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
+// TorrentSnapshotLimit is the maximum number of torrents returned by ListTorrents.
+const TorrentSnapshotLimit = 100
+
 type TorrentAPI interface {
 	ListTorrents(context.Context, int) ([]models.Torrent, error)
 	TorrentInfo(context.Context, string) (models.TorrentInfo, error)
@@ -20,7 +23,7 @@ type TorrentService struct{ api TorrentAPI }
 func NewTorrentService(api TorrentAPI) *TorrentService { return &TorrentService{api: api} }
 
 func (s *TorrentService) ListTorrents(ctx context.Context) ([]models.Torrent, error) {
-	return s.api.ListTorrents(ctx, 100)
+	return s.api.ListTorrents(ctx, TorrentSnapshotLimit)
 }
 func (s *TorrentService) TorrentInfo(ctx context.Context, id string) (models.TorrentInfo, error) {
 	return s.api.TorrentInfo(ctx, id)

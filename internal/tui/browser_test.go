@@ -226,3 +226,51 @@ func TestBrowserPathConfirmationRetriesFailedRead(t *testing.T) {
 		t.Fatalf("confirmation did not reuse the successful read: error=%q entries=%v", m.browser.Err, m.browser.Entries)
 	}
 }
+
+func TestBrowserCompletionKeysWaitForDirectoryRead(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "ready.torrent")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
+	m, read := uxRune(m, '/')
+	updated, _ := m.Update(tea.PasteMsg{Content: "ready.torrent"})
+	m = updated.(Model)
+	if m.browser.pathInput.Value() != file || read == nil {
+		t.Fatalf("fixture did not start a read for %q", m.browser.pathInput.Value())
+	}
+	for _, key := range []rune{tea.KeyTab, tea.KeyUp, tea.KeyDown, tea.KeyEnter} {
+		var cmd tea.Cmd
+		m, cmd = uxPress(m, tea.KeyPressMsg{Code: key})
+		if cmd != nil || !m.browser.EditingPath || len(m.browser.Selected) != 0 || m.browser.pathInput.Value() != file {
+			t.Fatalf("key %v acted on a pending directory read", key)
+		}
+	}
+	updated, _ = m.Update(read())
+	m, _ = uxPress(updated.(Model), tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.browser.EditingPath || !slices.Equal(browserImportablePaths(m.browser), []string{file}) {
+		t.Fatalf("ready completion did not select %q", file)
+	}
+}
+
+func TestBrowserClipboardReplyIsScopedToPathEdit(t *testing.T) {
+	dir := t.TempDir()
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
+	m, _ = uxRune(m, '/')
+	delayed := browserEditInputMsg{session: m.browser.editSession, msg: tea.PasteMsg{Content: "first-edit.torrent"}}
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	m, _ = uxRune(m, '/')
+	before := m.browser.pathInput.Value()
+	updated, cmd := m.Update(delayed)
+	m = updated.(Model)
+	if cmd != nil || m.browser.pathInput.Value() != before {
+		t.Fatalf("old clipboard result changed the next edit: %q", m.browser.pathInput.Value())
+	}
+	updated, _ = m.Update(browserEditInputMsg{session: m.browser.editSession, msg: tea.PasteMsg{Content: "current.torrent"}})
+	if got := updated.(Model).browser.pathInput.Value(); got != filepath.Join(dir, "current.torrent") {
+		t.Fatalf("current clipboard result was not applied: %q", got)
+	}
+}

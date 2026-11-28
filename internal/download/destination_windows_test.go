@@ -30,25 +30,58 @@ func TestWindowsPublicationPath(t *testing.T) {
 func TestWindowsPublishesToLongPath(t *testing.T) {
 	t.Run("drive", func(t *testing.T) { checkWindowsLongPublication(t, t.TempDir()) })
 	t.Run("UNC", func(t *testing.T) {
-		// Set to a writable directory on an ACL-capable SMB share in native runs.
-		root := os.Getenv("RDTUI_TEST_UNC_DIR")
-		if root == "" {
-			t.Skip("RDTUI_TEST_UNC_DIR not configured")
-		}
-		if !strings.HasPrefix(root, `\\`) {
-			t.Fatal("RDTUI_TEST_UNC_DIR must be a UNC path")
-		}
-		dir, err := os.MkdirTemp(root, "rdtui-publication-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := os.RemoveAll(dir); err != nil {
-				t.Error(err)
-			}
-		})
-		checkWindowsLongPublication(t, dir)
+		checkWindowsLongPublication(t, windowsTestUNCDir(t, "RDTUI_TEST_UNC_DIR"))
 	})
+}
+
+func TestWindowsAlternateSMBIdentityCanPublish(t *testing.T) {
+	dir := windowsTestUNCDir(t, "RDTUI_TEST_UNC_ALTERNATE_DIR")
+	ordinary := filepath.Join(dir, "ordinary")
+	if err := os.WriteFile(ordinary, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(ordinary, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner == nil || owner.Equals(local.User.Sid) {
+		t.Fatal("configured SMB share did not create the file under an alternate owner")
+	}
+	final := filepath.Join(dir, "file")
+	dest := stageWindowsTestPayload(t, final, "published", false)
+	if err := dest.Publish(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertWindowsFileContents(t, final, "published")
+}
+
+func windowsTestUNCDir(t *testing.T, env string) string {
+	t.Helper()
+	root := os.Getenv(env)
+	if root == "" {
+		t.Skipf("%s not configured", env)
+	}
+	if !strings.HasPrefix(root, `\\`) {
+		t.Fatalf("%s must be a UNC path", env)
+	}
+	dir, err := os.MkdirTemp(root, "rdtui-publication-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
 }
 
 func checkWindowsLongPublication(t *testing.T, root string) {
@@ -74,6 +107,61 @@ func checkWindowsLongPublication(t *testing.T, root string) {
 				t.Fatal(err)
 			}
 			assertWindowsFileContents(t, final, tc.name)
+		})
+	}
+}
+
+func TestWindowsNewFileKeepsOrdinaryDestinationDACL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{name: "create"},
+		{name: "replace absent", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			user, err := windows.GetCurrentProcessToken().GetTokenUser()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dacl, _, err := sd.DACL()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+				windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+				nil, nil, dacl, nil); err != nil {
+				t.Fatal(err)
+			}
+			ordinary := filepath.Join(dir, "ordinary")
+			if err := os.WriteFile(ordinary, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := windowsTestDACL(t, ordinary)
+			if !strings.Contains(want, ";;;BU)") {
+				t.Fatalf("ordinary file did not inherit the Builtin Users ACE: %s", want)
+			}
+			final := filepath.Join(dir, "file")
+			dest := stageWindowsTestPayload(t, final, "published", tc.replace)
+			if got := windowsTestDACL(t, dest.Path()); strings.Contains(got, ";;;BU)") {
+				t.Fatalf("staging exposed the payload under the destination ACL: %s", got)
+			}
+			if err := dest.Publish(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			assertWindowsFileContents(t, final, "published")
+			// The copied ACL may have different inheritance bookkeeping;
+			// compare every effective ACE, independent of provenance.
+			_, wantACEs, _ := strings.Cut(want, "(")
+			_, gotACEs, _ := strings.Cut(windowsTestDACL(t, final), "(")
+			if strings.ReplaceAll(gotACEs, ";ID;", ";;") != strings.ReplaceAll(wantACEs, ";ID;", ";;") {
+				t.Fatalf("published ACEs = (%s, want (%s", gotACEs, wantACEs)
+			}
 		})
 	}
 }

@@ -124,8 +124,9 @@ retain the last snapshot and retry, without freeing admission. `ErrBackendLost`
 can establish terminal failure. TUI results carry feature generation and download
 reference; queue observations also check queue ID and item identity. Old and
 duplicate terminal messages cannot advance the next item.
-Backend loss does not undo a completed publication. The queue keeps a known
-terminal outcome and stops before preparing another item.
+Backend loss does not undo a completed publication. The queue keeps the confirmed
+item outcome, records the stop cause separately, and stops before preparing another
+item. A cancellation arriving after publication likewise does not undo completion.
 
 `BulkQueue` reserves a `QueueLease` for the **entire queue**, including URL
 resolution, overwrite prompts, and gaps. An unrelated active download rejects
@@ -140,6 +141,11 @@ and publish the complete payload at that path. Without overwrite consent, a
 file that appears during transfer survives; with consent, the old file remains
 available until publication. The direct backend requires a complete HTTP `200`
 response, including empty and chunked responses. A partial `206` is not success.
+Publication checks for cancellation after preparing permissions and before the
+rename or link. On Linux and macOS, replacement preserves the destination's
+access ACL. On Windows, new files receive a protected copy of the destination
+folder's inherited file DACL at publication; later parent ACL changes do not
+propagate to that copy.
 
 `QueueSnapshot` is an immutable observation (nested mutable results are copied).
 UI polls do not drive execution. `QueueDecision` identifies queue ID and item
@@ -210,6 +216,8 @@ cancel its wait independently while the runtime-owned refresh remains bounded.
 Of overlapping interactive replacements for the same generation, the first
 successful commit wins. A late completion cannot persist its credentials over
 that session or return a snapshot of another login.
+A successful login returns its own committed display snapshot. If a different
+login wins first, the TUI uses the credential owner's current snapshot.
 Interactive replacement changes generation and serializes durable commit with
 replacement; an old refresh cannot overwrite a new session or credentials.
 An interactive device candidate must validate before it can win this commit.
@@ -259,6 +267,8 @@ responses are validated before replacing credentials; error diagnostics are
 bounded. Private-token input is masked and key contents are not logged.
 A newly opened debug log replaces the previous file rather than writing new
 entries through an inode that a reader of the old log may still have open.
+Windows creates the new log with a protected ACL. If replacement is blocked,
+diagnostics go to a separate private log and the path is reported on stderr.
 
 ## Configuration provenance and atomic replacement
 
@@ -287,9 +297,10 @@ not a cross-process lock, cross-file transaction, or power-loss durability promi
 ### TUI UX presentation contracts
 
 `internal/tui/layout.go` owns fixed list geometry and single-line feedback;
-`activity.go` projects existing observed transfer/queue state and returns to the
-prior base screen with a dedicated context. `navigation.go` owns page movement,
-ordering and the quit dialog. Quit context is separate from popup/download return
+`activity.go` presents pending admission as well as observed transfers and queues;
+opening activity uses that same priority and returns to the prior base screen.
+`navigation.go` owns page movement, ordering and the quit dialog.
+Quit context is separate from popup/download return
 destinations. No render path starts work or performs network I/O. Standalone
 download observation continues outside the progress screen at the existing cadence.
 Queue observations update the screen beneath a quit confirmation without replacing
@@ -297,7 +308,8 @@ that confirmation. Canceling quit reveals any newly pending overwrite decision;
 the cancellation key can never double as authorization for that decision.
 Sort and quit dialogs keep the next key while either a queue or an individual
 download awaits overwrite confirmation. A file or target picker retains its
-source torrent, and source deletion is associated with the admitted transfer
+source torrent and verifies the captured ID when a full list page cannot prove
+its absence. Source deletion is associated only with the admitted transfer
 reference. After reauthentication the TUI resumes observing active work without
 replaying a start or confirming a pending decision.
 The delete reply may clear only the transfer association captured at confirmation.

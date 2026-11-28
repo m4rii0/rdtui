@@ -4,6 +4,9 @@ func overlayShortcutDefs(m Model) []shortcutDef {
 	if m.missingPickerSource() {
 		return []shortcutDef{shortcut(actionPopupCancel, shortcutGroupNavigation, 0, []string{"esc"}, "esc", "dismiss")}
 	}
+	if (m.mode == modeSelectFiles || m.mode == modeChooseTarget) && m.pickerCheck.InFlight {
+		return []shortcutDef{shortcut(actionPopupCancel, shortcutGroupNavigation, 0, []string{"esc"}, "esc", "cancel")}
+	}
 	switch m.mode {
 	case modeSort:
 		return []shortcutDef{

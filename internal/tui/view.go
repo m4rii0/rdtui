@@ -203,7 +203,7 @@ func renderDownloadView(m Model) string {
 	header := renderHeaderLine(renderCompactHeader(m.version, username(m)), m, innerWidth)
 
 	lines := []string{header, ""}
-	if m.download == nil {
+	if m.download == nil || m.standaloneStarting() {
 		lines = append(lines, m.spinner.View()+" "+mutedStyle.Render("preparing download..."))
 	} else {
 		d := m.download

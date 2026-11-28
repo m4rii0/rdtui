@@ -85,12 +85,13 @@ func (m Model) handleBulkStarted(msg bulkStartedMsg) (tea.Model, tea.Cmd) {
 		if msg.active != nil {
 			m.showTransfer(msg.active.Ref, msg.active.Download)
 			if m.mode == modeBulkDownload {
-				m.returnMode, m.mode = modeBulkConfirm, modeDownload
+				m.transferReturnMode, m.mode = modeBulkConfirm, modeDownload
 			}
 			cmd := m.pollDownload()
 			return m, cmd
 		}
 		if m.mode == modeBulkDownload {
+			m.transferReturnMode = ""
 			m.mode = modeBulkConfirm
 		}
 		return m, nil
@@ -161,7 +162,11 @@ func (m Model) handleBulkSnapshot(msg bulkSnapshotMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.snapshot.Finished {
 		success, failed, skipped := m.bulk.resultCounts()
-		m.status = "Bulk download complete: " + bulkSummaryLine(success, failed, skipped)
+		prefix := "Bulk download complete: "
+		if msg.snapshot.StopErr != nil {
+			prefix = "Bulk download stopped: "
+		}
+		m.status = prefix + bulkSummaryLine(success, failed, skipped)
 		if canceled := m.bulk.canceledCount(); canceled > 0 {
 			m.status += fmt.Sprintf(", %d canceled", canceled)
 		}
