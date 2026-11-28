@@ -2,6 +2,7 @@ package update
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -11,25 +12,32 @@ import (
 
 func ParseChecksums(data []byte) (map[string]string, error) {
 	checksums := map[string]string{}
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		var digest, name string
+		for field := range strings.FieldsSeq(line) {
+			if digest == "" {
+				digest = field
+				continue
+			}
+			name = field
+			break
+		}
+		if name == "" {
 			return nil, fmt.Errorf("parse checksums: malformed line %q", line)
 		}
-		digest := strings.ToLower(fields[0])
+		digest = strings.ToLower(digest)
 		if len(digest) != sha256.Size*2 {
-			return nil, fmt.Errorf("parse checksums: invalid sha256 digest for %q", fields[1])
+			return nil, fmt.Errorf("parse checksums: invalid sha256 digest for %q", name)
 		}
 		if _, err := hex.DecodeString(digest); err != nil {
-			return nil, fmt.Errorf("parse checksums: invalid sha256 digest for %q: %w", fields[1], err)
+			return nil, fmt.Errorf("parse checksums: invalid sha256 digest for %q: %w", name, err)
 		}
-		name := strings.TrimPrefix(fields[1], "*")
-		checksums[name] = digest
+		checksums[strings.TrimPrefix(name, "*")] = digest
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("parse checksums: %w", err)

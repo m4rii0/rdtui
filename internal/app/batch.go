@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -142,12 +143,11 @@ func (s *BatchService) run(ctx context.Context, items []ItemOutcome, throttled b
 }
 
 func (s *BatchService) Delete(ctx context.Context, ids []string) BatchResult {
-	ids = slices.Clone(ids)
 	items := make([]ItemOutcome, len(ids))
 	for i, id := range ids {
 		items[i] = ItemOutcome{TorrentID: id}
 	}
-	return s.run(ctx, items, true, func(i int, _ *ItemOutcome) error { return s.api.DeleteTorrent(ctx, ids[i]) })
+	return s.run(ctx, items, true, func(_ int, item *ItemOutcome) error { return s.api.DeleteTorrent(ctx, item.TorrentID) })
 }
 
 func (s *BatchService) Select(ctx context.Context, selections []FileSelection) BatchResult {
@@ -163,13 +163,12 @@ func (s *BatchService) Select(ctx context.Context, selections []FileSelection) B
 }
 
 func (s *BatchService) Import(ctx context.Context, paths []string) BatchResult {
-	paths = slices.Clone(paths)
 	items := make([]ItemOutcome, len(paths))
 	for i, path := range paths {
 		items[i] = ItemOutcome{Source: path}
 	}
-	return s.run(ctx, items, false, func(i int, item *ItemOutcome) error {
-		added, err := s.api.AddTorrentPath(ctx, paths[i])
+	return s.run(ctx, items, false, func(_ int, item *ItemOutcome) error {
+		added, err := s.api.AddTorrentPath(ctx, item.Source)
 		if err == nil {
 			item.TorrentCreatedID = added.ID
 		}
@@ -178,7 +177,6 @@ func (s *BatchService) Import(ctx context.Context, paths []string) BatchResult {
 }
 
 func (s *BatchService) CopyLinks(ctx context.Context, requests []LinkRequest) LinkBatchResult {
-	requests = slices.Clone(requests)
 	items := make([]ItemOutcome, len(requests))
 	for i, request := range requests {
 		items[i] = ItemOutcome{TorrentID: request.TorrentID, TargetIndex: request.Target.Index, Source: request.Target.Link}
@@ -186,15 +184,12 @@ func (s *BatchService) CopyLinks(ctx context.Context, requests []LinkRequest) Li
 			items[i].Kind = OutcomeSkipped
 		}
 	}
-	result := LinkBatchResult{BatchResult: s.run(ctx, items, true, func(i int, item *ItemOutcome) error {
-		resolved, err := s.api.UnrestrictLink(ctx, requests[i].Target.Link)
+	result := LinkBatchResult{BatchResult: s.run(ctx, items, true, func(_ int, item *ItemOutcome) error {
+		resolved, err := s.api.UnrestrictLink(ctx, item.Source)
 		if err != nil {
 			return err
 		}
-		item.URL = resolved.Download
-		if item.URL == "" {
-			item.URL = resolved.Link
-		}
+		item.URL = cmp.Or(resolved.Download, resolved.Link)
 		if item.URL == "" {
 			return errors.New("resolved link is empty")
 		}

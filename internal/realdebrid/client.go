@@ -414,7 +414,7 @@ func (c *Client) newRequest(ctx context.Context, method, endpoint string, body i
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", userAgent())
+	req.Header.Set("User-Agent", "rdtui/"+version.Current())
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -434,14 +434,6 @@ func (c *Client) sendAuthenticated(req *http.Request) (*http.Response, error) {
 		return nil, errors.Join(apiErr, c.authErrorHandler(token, apiErr))
 	}
 	return resp, nil
-}
-
-func userAgent() string {
-	appVersion := strings.TrimSpace(version.Current())
-	if appVersion == "" {
-		appVersion = "dev"
-	}
-	return "rdtui/" + appVersion
 }
 
 func (c *Client) decodeResponse(resp *http.Response, target any, okStatuses ...int) error {
