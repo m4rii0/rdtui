@@ -781,29 +781,6 @@ func (s *websocketStream) Write(p []byte) (int, error) {
 
 func (s *websocketStream) Close() error { return s.conn.Close() }
 
-type execProcess struct {
-	cmd *exec.Cmd
-}
-
-func newExecProcess(binaryPath string, args []string) (process, error) {
-	cmd := exec.Command(binaryPath, args...)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	return &execProcess{cmd: cmd}, nil
-}
-
-func (p *execProcess) Start() error {
-	return p.cmd.Start()
-}
-
-func (p *execProcess) Wait() error {
-	return p.cmd.Wait()
-}
-
-func (p *execProcess) Kill() error {
-	return p.cmd.Process.Kill()
-}
-
 type rpcAdapter struct {
 	client    *arigo.Client
 	closeOnce sync.Once

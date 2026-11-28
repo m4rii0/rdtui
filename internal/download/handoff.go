@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -71,11 +72,11 @@ func CopyURLContext(parent context.Context, value string) (bool, error) {
 	return false, errors.Join(failures...)
 }
 
-func FilenameForURL(path string, fallback string) string {
+func FilenameForURL(urlPath string, fallback string) string {
 	if fallback != "" {
 		return fallback
 	}
-	base := filepath.Base(path)
+	base := path.Base(urlPath)
 	if base == "." || base == "/" || base == "" {
 		return "download"
 	}
