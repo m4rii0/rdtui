@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestSplitPathInput(t *testing.T) {
@@ -82,5 +84,62 @@ func TestBrowserSortsDirectoriesBeforeTorrentFiles(t *testing.T) {
 	}
 	if !slices.Equal(names, want[1:]) {
 		t.Errorf("completions = %v, want %v", names, want[1:])
+	}
+}
+
+func TestBrowserCtrlAOnlyTogglesVisibleFiles(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode = modeFileBrowser
+	other := filepath.Join("A", "one.torrent")
+	visible := filepath.Join("B", "two.torrent")
+	subdir := filepath.Join("B", "subdir")
+	m.browser = fileBrowserState{
+		CurrentDir: "B",
+		Entries:    []browserEntry{{Path: subdir, IsDir: true}, {Path: visible}},
+		Selected:   map[string]struct{}{other: {}},
+	}
+	ctrlA := tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl}
+	m, _ = uxPress(m, ctrlA)
+	if got := browserImportablePaths(m.browser); !slices.Equal(got, []string{other, visible}) {
+		t.Fatalf("selected for import after Ctrl+A = %v, want both files", got)
+	}
+	if _, selected := m.browser.Selected[subdir]; selected {
+		t.Fatal("Ctrl+A selected a directory")
+	}
+	m, _ = uxPress(m, ctrlA)
+	if got := browserImportablePaths(m.browser); !slices.Equal(got, []string{other}) {
+		t.Fatalf("selected for import after a second Ctrl+A = %v, want only %s", got, other)
+	}
+}
+
+func TestBrowserCtrlAIgnoresPreviousDirectoryWhileLoadingAndOnError(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode = modeFileBrowser
+	dir := t.TempDir()
+	nextDir := filepath.Join(dir, "missing")
+	previous := filepath.Join(dir, "previous.torrent")
+	other := filepath.Join(dir, "elsewhere", "selected.torrent")
+	m.browser = fileBrowserState{
+		CurrentDir: dir,
+		Entries:    []browserEntry{{Path: nextDir, IsDir: true}, {Path: previous}},
+		Selected:   map[string]struct{}{other: {}},
+	}
+	m, read := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if read == nil {
+		t.Fatal("opening the next directory did not start a read")
+	}
+	ctrlA := tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl}
+	m, _ = uxPress(m, ctrlA)
+	if got := browserImportablePaths(m.browser); !slices.Equal(got, []string{other}) {
+		t.Fatalf("Ctrl+A during directory load changed the import selection: %v", got)
+	}
+	msg := read().(browserReadDirMsg)
+	if msg.err == nil {
+		t.Fatal("reading the missing directory succeeded")
+	}
+	updated, _ := m.Update(msg)
+	m, _ = uxPress(updated.(Model), ctrlA)
+	if got := browserImportablePaths(m.browser); !slices.Equal(got, []string{other}) {
+		t.Fatalf("Ctrl+A after a directory error changed the import selection: %v", got)
 	}
 }

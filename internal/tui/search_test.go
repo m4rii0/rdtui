@@ -6,7 +6,6 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
@@ -308,26 +307,16 @@ func contains(s, sub string) bool {
 }
 
 func TestHighlightCharsNoIndices(t *testing.T) {
-	got := highlightChars("hello", nil, matchHighlightStyle)
+	got := highlightChars("hello", nil)
 	if got != "hello" {
 		t.Fatalf("got %q, want %q", got, "hello")
 	}
 }
 
 func TestHighlightCharsWithIndices(t *testing.T) {
-	style := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("226"))
-	got := highlightChars("hello", []int{0, 1}, style)
-	plain := stripAnsi(got)
-	if plain != "hello" {
-		t.Fatalf("stripped = %q, want %q", plain, "hello")
-	}
-	gotNoStyle := highlightChars("hello", []int{0, 1}, lipgloss.NewStyle())
-	if gotNoStyle != "hello" {
-		t.Fatalf("empty style should not change string, got %q", gotNoStyle)
-	}
-	gotNoIndices := highlightChars("hello", nil, style)
-	if gotNoIndices != "hello" {
-		t.Fatalf("no indices should not change string, got %q", gotNoIndices)
+	got := highlightChars("hello", []int{0, 1})
+	if want := matchHighlightSGR + "he" + ansi.ResetStyle + "llo"; got != want {
+		t.Fatalf("highlight = %q, want %q", got, want)
 	}
 }
 
@@ -478,25 +467,6 @@ func TestSearchQuestionMarkStaysInInput(t *testing.T) {
 	if m.searchInput.Value() != "?" {
 		t.Fatalf("searchInput value = %q, want ?", m.searchInput.Value())
 	}
-}
-
-func stripAnsi(s string) string {
-	var b strings.Builder
-	esc := false
-	for _, r := range s {
-		if r == '\x1b' {
-			esc = true
-			continue
-		}
-		if esc {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-				esc = false
-			}
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
 }
 
 func idsOf(torrents []models.Torrent) []string {

@@ -129,11 +129,20 @@ func (b *fileBrowserState) readDirCmd() tea.Cmd {
 	}
 }
 
+func (b *fileBrowserState) setDirectory(dir string) {
+	if b.CurrentDir != dir {
+		b.CurrentDir = dir
+		b.Entries = nil
+		b.Err = ""
+	}
+}
+
 func (b *fileBrowserState) handleReadDir(msg browserReadDirMsg) {
 	if msg.dir != b.CurrentDir {
 		return
 	}
 	if msg.err != nil {
+		b.Entries = nil
 		b.Err = msg.err.Error()
 		debug.Log("handleReadDir: error reading dir %s: %s", b.CurrentDir, b.Err)
 		return
@@ -236,7 +245,7 @@ func (b *fileBrowserState) openCurrent() tea.Cmd {
 	}
 	if entry.IsDir {
 		b.pushNav()
-		b.CurrentDir = entry.Path
+		b.setDirectory(entry.Path)
 		b.VisualMode = false
 		return b.readDirCmd()
 	}
@@ -249,7 +258,7 @@ func (b *fileBrowserState) goUp() tea.Cmd {
 	if parent == b.CurrentDir {
 		return nil
 	}
-	b.CurrentDir = parent
+	b.setDirectory(parent)
 	b.VisualMode = false
 	b.popNav()
 	return b.readDirCmd()
@@ -268,13 +277,13 @@ func (b *fileBrowserState) toggleCurrent() {
 }
 
 func (b *fileBrowserState) toggleAll() {
-	torrentCount := 0
+	allSelected := true
 	for _, entry := range b.Entries {
-		if !entry.IsDir {
-			torrentCount++
+		if _, selected := b.Selected[entry.Path]; !entry.IsDir && !selected {
+			allSelected = false
+			break
 		}
 	}
-	allSelected := torrentCount > 0 && len(b.Selected) >= torrentCount
 	for _, entry := range b.Entries {
 		if entry.IsDir {
 			continue
@@ -327,7 +336,6 @@ func (b *fileBrowserState) selectedPaths() []string {
 	for path := range b.Selected {
 		out = append(out, path)
 	}
-	slices.Sort(out)
 	return out
 }
 
@@ -437,7 +445,7 @@ func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
 		if typedVal == "" || typedAbs == highlighted.Path || strings.HasPrefix(highlighted.Path, typedAbs+string(os.PathSeparator)) {
 			if highlighted.IsDir {
 				b.pushNav()
-				b.CurrentDir = highlighted.Path
+				b.setDirectory(highlighted.Path)
 				b.VisualMode = false
 				b.pathInput.SetValue(highlighted.Path + string(os.PathSeparator))
 				b.pathInput.CursorEnd()
@@ -448,7 +456,7 @@ func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
 			if strings.EqualFold(filepath.Ext(highlighted.Path), ".torrent") {
 				b.Selected[highlighted.Path] = struct{}{}
 				parentDir := filepath.Dir(highlighted.Path)
-				b.CurrentDir = parentDir
+				b.setDirectory(parentDir)
 				b.stopEditing()
 				return b.readDirCmd(), false, highlighted.Path, ""
 			}
@@ -469,7 +477,7 @@ func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
 	}
 	if info.IsDir() {
 		b.pushNav()
-		b.CurrentDir = abs
+		b.setDirectory(abs)
 		b.VisualMode = false
 		b.pathInput.SetValue(abs + string(os.PathSeparator))
 		b.pathInput.CursorEnd()
@@ -480,7 +488,7 @@ func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
 	if strings.EqualFold(filepath.Ext(abs), ".torrent") {
 		b.Selected[abs] = struct{}{}
 		parentDir := filepath.Dir(abs)
-		b.CurrentDir = parentDir
+		b.setDirectory(parentDir)
 		b.stopEditing()
 		return b.readDirCmd(), false, abs, ""
 	}

@@ -1,6 +1,9 @@
 package tui
 
-import "charm.land/lipgloss/v2"
+import (
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+)
 
 // ── Cyberpunk palette ────────────────────────────────────────────────────────
 
@@ -51,8 +54,9 @@ var (
 	statusErrorStyle       = lipgloss.NewStyle().Foreground(colorRed).Bold(true)
 
 	// Search
-	searchStyle         = lipgloss.NewStyle().Foreground(colorViolet)
-	matchHighlightStyle = lipgloss.NewStyle().Bold(true).Foreground(colorAmber).Underline(true)
+	searchStyle = lipgloss.NewStyle().Foreground(colorViolet)
+	// Emit one SGR span per match; Lip Gloss underlines each rune separately.
+	matchHighlightSGR = (ansi.Style{}).Bold().ForegroundColor(colorAmber).Underline(true).String()
 
 	// Footer
 	footerKeyStyle     = lipgloss.NewStyle().Bold(true).Foreground(colorNeon)

@@ -46,17 +46,35 @@ func TestAdaptiveColumns(t *testing.T) {
 
 func TestAdaptiveColumnHighlights(t *testing.T) {
 	torrent := models.Torrent{ID: "a", Filename: "映像 Movie", Status: "downloaded", Bytes: 2048}
-	results := filterTorrentsWithMatches([]models.Torrent{torrent}, "Movie")
-	if len(results) != 1 {
-		t.Fatal("missing fuzzy match")
-	}
-	row := renderTableRow(torrent, tableColumns(39, false), results[0].indices, false)
-	if !strings.Contains(ansi.Strip(row), "映像 Movie") || !strings.Contains(row, "\x1b[") {
-		t.Fatalf("name match lost: %q", row)
+	for _, query := range []string{"像 Movie", "DONE"} {
+		results := filterTorrentsWithMatches([]models.Torrent{torrent}, query)
+		if len(results) != 1 {
+			t.Fatalf("missing fuzzy match for %q", query)
+		}
+		for _, width := range []int{39, 100} {
+			row := renderTableRow(torrent, tableColumns(width, false), results[0].indices, false)
+			if !strings.Contains(ansi.Strip(row), "映像 Movie") ||
+				!strings.Contains(row, matchHighlightSGR+query+ansi.ResetStyle) {
+				t.Errorf("width %d: %q was not fully highlighted in %q", width, query, row)
+			}
+		}
 	}
 	rows := []models.Torrent{{ID: "a", Bytes: 2}, {ID: "b", Bytes: 1}}
 	sortTorrents(rows, colSize, true)
 	if rows[0].ID != "b" {
 		t.Fatal("hidden size column not sortable")
+	}
+}
+
+func TestSearchHighlightKeepsEmojiInOneGrapheme(t *testing.T) {
+	const emoji = "👩‍💻"
+	torrent := models.Torrent{ID: "a", Filename: strings.Repeat("a", 29) + emoji + "X"}
+	results := filterTorrentsWithMatches([]models.Torrent{torrent}, "💻")
+	if len(results) != 1 {
+		t.Fatal("missing match for emoji component")
+	}
+	row := renderTableRow(torrent, []columnSpec{{Index: colName, Width: 32}}, results[0].indices, false)
+	if ansi.Strip(row) != torrent.Filename || !strings.Contains(row, matchHighlightSGR+emoji+ansi.ResetStyle) {
+		t.Fatalf("search split a grapheme or clipped a filename that fits: %q", row)
 	}
 }

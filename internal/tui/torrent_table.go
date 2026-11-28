@@ -7,6 +7,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/clipperhouse/uax29/v2/graphemes"
 	"github.com/m4rii0/rdtui/pkg/models"
 	"github.com/sahilm/fuzzy"
 )
@@ -157,7 +158,7 @@ func renderTableHeader(columns []columnSpec, sortCol int, sortAsc bool, width in
 }
 
 func renderTableRow(torrent models.Torrent, columns []columnSpec, matchIndices []int, selected bool) string {
-	var fm map[int][]int
+	var fm [columnCount][]int
 	if len(matchIndices) > 0 {
 		fm = fieldMatchIndices(torrent, matchIndices)
 	}
@@ -166,34 +167,19 @@ func renderTableRow(torrent models.Torrent, columns []columnSpec, matchIndices [
 		var value string
 		switch col.Index {
 		case colStatus:
-			plain := statusLabelPlain(torrent.Status)
-			if col.Width <= 6 {
-				plain = statusLabelForSearch(torrent.Status)
-			}
-			if fm != nil {
-				plain = highlightChars(plain, fm[colStatus], matchHighlightStyle)
+			plain := highlightChars(statusLabelForSearch(torrent.Status), fm[colStatus])
+			if col.Width > 6 {
+				plain = statusLabelPrefix(torrent.Status) + plain
 			}
 			value = styledStatusLabel(torrent.Status, plain)
 		case colProgress:
-			value = formatProgress(torrent.Progress)
-			if fm != nil {
-				value = highlightChars(value, fm[colProgress], matchHighlightStyle)
-			}
+			value = highlightChars(formatProgress(torrent.Progress), fm[colProgress])
 		case colSize:
-			value = humanBytes(torrent.Bytes)
-			if fm != nil {
-				value = highlightChars(value, fm[colSize], matchHighlightStyle)
-			}
+			value = highlightChars(humanBytes(torrent.Bytes), fm[colSize])
 		case colAdded:
-			value = formatAddedTime(torrent.Added)
-			if fm != nil {
-				value = highlightChars(value, fm[colAdded], matchHighlightStyle)
-			}
+			value = highlightChars(formatAddedTime(torrent.Added), fm[colAdded])
 		case colName:
-			value = torrent.Filename
-			if fm != nil {
-				value = highlightChars(value, fm[colName], matchHighlightStyle)
-			}
+			value = highlightChars(torrent.Filename, fm[colName])
 			if selected {
 				value = selectedStyle.Render(value)
 			}
@@ -215,37 +201,24 @@ func padVisual(content string, width int, alignRight bool) string {
 	return content + pad
 }
 
-func statusLabelPlain(status string) string {
+func statusLabelPrefix(status string) string {
 	switch status {
 	case "downloaded":
-		return "✓ DONE"
+		return "✓ "
 	case "downloading":
-		return "● DL"
-	case "queued":
-		return "◌ QD"
-	case "compressing":
-		return "◌ CMP"
-	case "uploading":
-		return "◌ UL"
-	case "waiting_files_selection":
-		return "◐ WAIT"
-	case "magnet_conversion":
-		return "◐ MAG"
-	case "error":
-		return "✗ ERR"
-	case "dead":
-		return "✗ DEAD"
-	case "virus":
-		return "✗ VIRUS"
-	case "magnet_error":
-		return "✗ MAGERR"
+		return "● "
+	case "queued", "compressing", "uploading":
+		return "◌ "
+	case "waiting_files_selection", "magnet_conversion":
+		return "◐ "
+	case "error", "dead", "virus", "magnet_error":
+		return "✗ "
 	default:
-		return status
+		return ""
 	}
 }
 
-// statusLabelForSearch returns ASCII-only labels used in torrentMatchString and
-// fieldMatchIndices so that byte indices from fuzzy.Find align with rune counts.
+// statusLabelForSearch omits decoration that is not part of the searchable text.
 func statusLabelForSearch(status string) string {
 	switch status {
 	case "downloaded":
@@ -275,14 +248,19 @@ func statusLabelForSearch(status string) string {
 	}
 }
 
+func torrentMatchFields(t models.Torrent) [columnCount]string {
+	return [columnCount]string{
+		colStatus:   statusLabelForSearch(t.Status),
+		colProgress: formatProgress(t.Progress),
+		colSize:     humanBytes(t.Bytes),
+		colName:     t.Filename,
+		colAdded:    formatAddedTime(t.Added),
+	}
+}
+
 func torrentMatchString(t models.Torrent) string {
-	return strings.Join([]string{
-		statusLabelForSearch(t.Status),
-		formatProgress(t.Progress),
-		humanBytes(t.Bytes),
-		t.Filename,
-		formatAddedTime(t.Added),
-	}, " ")
+	fields := torrentMatchFields(t)
+	return strings.Join(fields[:], " ")
 }
 
 func filterTorrents(torrents []models.Torrent, query string) []models.Torrent {
@@ -343,60 +321,56 @@ func (m *Model) applyFilter() {
 	}
 }
 
-func highlightChars(s string, indices []int, style lipgloss.Style) string {
+// indices are the increasing byte offsets of matched runes. Style whole
+// graphemes so ANSI escapes do not split what the terminal treats as one cell.
+func highlightChars(s string, indices []int) string {
 	if len(indices) == 0 {
 		return s
 	}
-	runes := []rune(s)
-	set := make(map[int]bool, len(indices))
-	for _, i := range indices {
-		if i >= 0 && i < len(runes) {
-			set[i] = true
-		}
-	}
 	var b strings.Builder
-	i := 0
-	for i < len(runes) {
-		if set[i] {
-			start := i
-			for i < len(runes) && set[i] {
-				i++
-			}
-			b.WriteString(style.Render(string(runes[start:i])))
-		} else {
-			b.WriteRune(runes[i])
-			i++
+	start, next := 0, 0
+	matching := false
+	for clusters := graphemes.FromString(s); clusters.Next(); {
+		offset := clusters.Start()
+		matched := next < len(indices) && indices[next] < clusters.End()
+		for next < len(indices) && indices[next] < clusters.End() {
+			next++
 		}
+		if matched == matching {
+			continue
+		}
+		b.WriteString(s[start:offset])
+		if matched {
+			b.WriteString(matchHighlightSGR)
+		} else {
+			b.WriteString(ansi.ResetStyle)
+		}
+		start, matching = offset, matched
+	}
+	b.WriteString(s[start:])
+	if matching {
+		b.WriteString(ansi.ResetStyle)
 	}
 	return b.String()
 }
 
-func fieldMatchIndices(t models.Torrent, matchIndices []int) map[int][]int {
-	fields := []struct {
-		col   int
-		value string
-	}{
-		{colStatus, statusLabelForSearch(t.Status)},
-		{colProgress, formatProgress(t.Progress)},
-		{colSize, humanBytes(t.Bytes)},
-		{colName, t.Filename},
-		{colAdded, formatAddedTime(t.Added)},
-	}
-	offsets := make([]int, len(fields))
-	offset := 0
-	for i, f := range fields {
-		offsets[i] = offset
-		offset += len([]rune(f.value)) + 1
-	}
-	result := make(map[int][]int)
-	for _, idx := range matchIndices {
-		for i, start := range offsets {
-			end := start + len([]rune(fields[i].value))
-			if idx >= start && idx < end {
-				result[fields[i].col] = append(result[fields[i].col], idx-start)
-				break
-			}
+func fieldMatchIndices(t models.Torrent, matchIndices []int) [columnCount][]int {
+	var result [columnCount][]int
+	start, next := 0, 0
+	for col, field := range torrentMatchFields(t) {
+		end := start + len(field)
+		for next < len(matchIndices) && matchIndices[next] < end {
+			result[col] = append(result[col], matchIndices[next]-start)
+			next++
 		}
+		// Ignore matches on the single space between fields.
+		if next < len(matchIndices) && matchIndices[next] == end {
+			next++
+		}
+		if next == len(matchIndices) {
+			break
+		}
+		start = end + 1
 	}
 	return result
 }

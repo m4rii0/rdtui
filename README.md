@@ -269,6 +269,7 @@ previous screen. The activity shortcut is inactive in searches and text-entry fo
 where `a` remains ordinary input. Main-screen search, feedback and activity rows
 reserve their space so messages do not move the table. On narrow terminals, secondary columns disappear
 before the torrent name; hidden columns remain searchable and sortable.
+Search highlights matching characters in displayed columns, including non-ASCII names.
 
 Press `?` to inspect shortcuts and the full current error; use arrows or
 `PgUp` / `PgDn` to scroll the help overlay. `q` also quits from detail and transfer
@@ -345,6 +346,8 @@ For torrents in `waiting_files_selection`, the app preselects the largest file b
 ### Local `.torrent` Import
 
 The file browser only shows directories and `.torrent` files. You can select multiple `.torrent` files before importing them as a batch.
+`Ctrl+A` toggles all files shown in the current directory without clearing
+files selected in other directories.
 
 Batch imports preserve partial success: if some uploads fail, the successful torrents remain added and the app reports which files failed.
 
