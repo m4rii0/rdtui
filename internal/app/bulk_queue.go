@@ -242,14 +242,14 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 			return queueOutcome(item, OutcomeSkipped, nil), nil
 		}
 	}
-	started, err := q.deps.Downloads.startDownload(ctx, lease, p, overwrite)
+	started, reservation, err := q.deps.Downloads.startDownload(ctx, lease, p, overwrite)
 	if errors.Is(err, download.ErrUncertainStart) {
 		outcome := queueOutcome(item, OutcomeFailed, err)
 		outcome.RemoteOutcomeUnknown = true
 		return outcome, err
 	}
 	if ctx.Err() != nil {
-		return q.cancelTransfer(s, lease, started.Snapshot.Ref, item, p.URL, ctx.Err()), ctx.Err()
+		return q.cancelTransfer(s, lease, started.Snapshot.Ref, reservation, item, p.URL, ctx.Err()), ctx.Err()
 	}
 	if err != nil {
 		outcome := queueOutcome(item, OutcomeFailed, err)
@@ -267,7 +267,7 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 		q.mu.Unlock()
 		lost := errors.Is(statusErr, download.ErrBackendLost)
 		if ctx.Err() != nil && !lost {
-			return q.cancelTransfer(s, lease, current.Ref, item, p.URL, ctx.Err()), ctx.Err()
+			return q.cancelTransfer(s, lease, current.Ref, nil, item, p.URL, ctx.Err()), ctx.Err()
 		}
 		if current.Download.IsTerminal() || lost {
 			outcome := queueOutcome(item, OutcomeSuccess, nil)
@@ -291,7 +291,7 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 			return outcome, nil
 		}
 		if errors.Is(statusErr, download.ErrClosed) || errors.Is(statusErr, download.ErrUncertainStart) || errors.Is(statusErr, ErrTransferStopUnconfirmed) || errors.Is(statusErr, ErrStaleDownload) {
-			outcome := q.cancelTransfer(s, lease, current.Ref, item, p.URL, statusErr)
+			outcome := q.cancelTransfer(s, lease, current.Ref, nil, item, p.URL, statusErr)
 			if outcome.Kind != OutcomeSuccess {
 				outcome.Kind = OutcomeFailed
 			}
@@ -299,7 +299,7 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 		}
 		if polled {
 			if err := q.deps.Wait(ctx, time.Second); err != nil {
-				return q.cancelTransfer(s, lease, current.Ref, item, p.URL, err), err
+				return q.cancelTransfer(s, lease, current.Ref, nil, item, p.URL, err), err
 			}
 		}
 		observed, err := q.deps.Downloads.Status(ctx, current.Ref)
@@ -310,7 +310,7 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 	}
 }
 
-func (q *BulkQueue) cancelTransfer(s *queueState, lease QueueLease, ref DownloadRef, item QueueItem, url string, cause error) ItemOutcome {
+func (q *BulkQueue) cancelTransfer(s *queueState, lease QueueLease, ref DownloadRef, reservation *startReservation, item QueueItem, url string, cause error) ItemOutcome {
 	// Do not reuse the canceled worker context. Preserve an earlier root deadline
 	// while giving an ordinary queue cancellation its independent stop budget.
 	deadline := time.Now().Add(2 * time.Second)
@@ -319,13 +319,19 @@ func (q *BulkQueue) cancelTransfer(s *queueState, lease QueueLease, ref Download
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	err := q.deps.Downloads.CancelQueued(ctx, lease, ref)
+	var current DownloadSnapshot
+	var err error
+	if reservation == nil {
+		current, err = q.deps.Downloads.CancelQueued(ctx, lease, ref)
+	} else {
+		current, err = q.deps.Downloads.cancelQueuedAdmission(ctx, lease, reservation)
+	}
 	outcome := queueOutcome(item, OutcomeCanceled, errors.Join(cause, err))
 	outcome.RemoteOutcomeUnknown = errors.Is(err, ErrTransferStopUnconfirmed) || errors.Is(err, download.ErrUncertainStart)
 	if errors.Is(err, download.ErrUncertainStart) {
 		outcome.Kind = OutcomeFailed
 	}
-	if current, ok := q.deps.Downloads.Current(); ok && current.Ref == ref {
+	if current.Ref != (DownloadRef{}) {
 		q.mu.Lock()
 		s.snapshot.Download = new(current)
 		q.mu.Unlock()

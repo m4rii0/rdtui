@@ -42,6 +42,15 @@ func TestBackendPublishesOnlyAuthorizedBytes(t *testing.T) {
 			{"confirmed replacement after removal", true, true, "downloaded"},
 		} {
 			t.Run(name+"/"+tc.scenario, func(t *testing.T) {
+				wantComplete, wantContent := tc.replace, tc.want
+				switch runtime.GOOS {
+				case "linux", "android", "darwin", "ios", "windows":
+				default:
+					if tc.replace && !tc.remove {
+						// Without target-specific ACL clearing, Unix replacement fails closed.
+						wantComplete, wantContent = false, "original"
+					}
+				}
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()
 				ready, release := make(chan struct{}, 1), make(chan struct{})
@@ -97,10 +106,10 @@ func TestBackendPublishesOnlyAuthorizedBytes(t *testing.T) {
 				defer ticker.Stop()
 				// Leaving the progress screen stops UI polling. Publication must
 				// finish even if nobody has called DownloadStatus since admission.
-				if tc.replace {
+				if wantComplete {
 					for {
 						info, err := os.Stat(path)
-						if err == nil && info.Size() == int64(len(tc.want)) {
+						if err == nil && info.Size() == int64(len(wantContent)) {
 							break
 						}
 						if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -124,20 +133,20 @@ func TestBackendPublishesOnlyAuthorizedBytes(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if task.IsComplete() != tc.replace {
+				if task.IsComplete() != wantComplete {
 					t.Fatalf("unexpected terminal status: %+v", task)
 				}
 				data, err := os.ReadFile(path)
-				if err != nil || string(data) != tc.want {
-					t.Fatalf("destination: %q, %v; want %q", data, err, tc.want)
+				if err != nil || string(data) != wantContent {
+					t.Fatalf("destination: %q, %v; want %q", data, err, wantContent)
 				}
 				if runtime.GOOS != "windows" && !tc.remove {
 					info, err := os.Stat(path)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if mode := info.Mode().Perm(); mode&0o077 != 0 {
-						t.Fatalf("publication widened private destination permissions: %o", mode)
+					if mode := info.Mode().Perm(); mode&^0o600 != 0 {
+						t.Fatalf("publication left permissions outside owner read/write: %o", mode)
 					}
 				}
 			})

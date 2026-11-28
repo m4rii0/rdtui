@@ -4,6 +4,7 @@ package download
 
 import (
 	"context"
+	"errors"
 	"os"
 )
 
@@ -14,6 +15,5 @@ func publishNewFile(ctx context.Context, staged, final string) error {
 	return os.Link(staged, final)
 }
 
-func readAccessACL(string) ([]byte, error) { return nil, nil }
-
-func applyAccessACL(path string, _ []byte, mode os.FileMode) error { return os.Chmod(path, mode) }
+// No ACL clearing implementation for this target; refuse replacement.
+func clearAccessACL(string) error { return errors.ErrUnsupported }

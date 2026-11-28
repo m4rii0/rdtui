@@ -161,9 +161,11 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loading = false
 		m.mode = modeMain
 		success, failed, canceled := 0, 0, 0
-		var failedNames []string
+		var failures []string
+		var unknown bool
 		focusID := ""
 		for _, result := range msg.result.Items {
+			unknown = unknown || result.RemoteOutcomeUnknown
 			switch result.Kind {
 			case app.OutcomeSuccess:
 				success++
@@ -175,33 +177,37 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 			default:
 				failed++
 				name := filepathBase(result.Source)
-				if errors.Is(result.Err, context.DeadlineExceeded) {
+				if result.Err != nil {
 					name += ": " + result.Err.Error()
 				}
-				failedNames = append(failedNames, name)
+				failures = append(failures, name)
 			}
 		}
 		if focusID != "" {
 			t.pendingFocusID = focusID
 		}
-		if failed == 0 {
-			m.status = fmt.Sprintf("Imported %d torrent file(s)", success)
-			m.errText = ""
-		} else {
-			m.status = fmt.Sprintf("Imported %d torrent file(s), %d failed", success, failed)
-			m.errText = "Failed: " + strings.Join(failedNames, ", ")
+		m.errText = ""
+		m.status = fmt.Sprintf("Imported %d torrent file(s)", success)
+		if failed > 0 {
+			m.status += fmt.Sprintf(", %d failed", failed)
 		}
 		if canceled > 0 {
 			m.status += fmt.Sprintf(", %d canceled", canceled)
-			m.errText = strings.TrimSpace(m.errText + "\n" + fmt.Sprint(msg.result.Err))
-		}
-		for _, item := range msg.result.Items {
-			if item.RemoteOutcomeUnknown {
-				m.errText = strings.TrimSpace(m.errText + "\nRemote outcome unknown; not replayed")
-				break
+			if msg.result.Err != nil {
+				failures = append(failures, msg.result.Err.Error())
 			}
 		}
 		cmd := m.refresh()
+		feedback := strings.Join(failures, ", ")
+		if unknown {
+			if feedback != "" {
+				feedback = " · " + feedback
+			}
+			feedback = "Remote outcome unknown; not replayed" + feedback
+		}
+		if feedback != "" {
+			cmd = tea.Batch(cmd, m.setFlash(flashWarn, feedback))
+		}
 		return *m, cmd
 	case selectFilesMsg:
 		m.loading = false

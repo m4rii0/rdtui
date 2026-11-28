@@ -161,6 +161,28 @@ func TestActivityReportsQueueStopAlongsideCompletedItems(t *testing.T) {
 	}
 }
 
+func TestActivityInterruptionYieldsToConfirmationUntilItExpires(t *testing.T) {
+	for _, screen := range []mode{modeMain, modeDetail} {
+		m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+		m.mode, m.width, m.height = screen, 100, 24
+		m.detail = &models.TorrentInfo{Filename: "example.torrent"}
+		m.bulk = &bulkDownloadState{QueueID: 1, Snapshot: app.QueueSnapshot{
+			ID: 1, Finished: true, StopErr: errors.New("download backend terminated"),
+		}}
+		m.returnMode = screen
+		updated, _ := m.Update(selectFilesMsg{})
+		m = updated.(Model)
+		view := ansi.Strip(renderView(m))
+		if !strings.Contains(view, "Updated torrent file selection") || strings.Contains(view, "download backend terminated") {
+			t.Fatalf("%s: interruption hid newer confirmation:\n%s", screen, view)
+		}
+		updated, _ = m.Update(m.flash.id)
+		if view := ansi.Strip(renderView(updated.(Model))); !strings.Contains(view, "download backend terminated") {
+			t.Fatalf("%s: interruption did not return after timeout:\n%s", screen, view)
+		}
+	}
+}
+
 func TestActivityFooterPriority(t *testing.T) {
 	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
 	m.mode = modeMain

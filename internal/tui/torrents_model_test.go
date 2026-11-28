@@ -249,7 +249,11 @@ func TestImportFocusesNewTorrentAfterRefresh(t *testing.T) {
 		selectedIdx: 0,
 	}
 
-	updated, cmd := m.Update(importMsg{result: app.BatchResult{Items: []app.ItemOutcome{{Source: "movie.torrent", TorrentCreatedID: "new", Kind: app.OutcomeSuccess}, {Source: "bad.torrent", Kind: app.OutcomeFailed, Err: errors.New("denied")}}}})
+	updated, cmd := m.Update(importMsg{result: app.BatchResult{Items: []app.ItemOutcome{
+		{Source: "movie.torrent", TorrentCreatedID: "new", Kind: app.OutcomeSuccess},
+		{Source: "bad.torrent", Kind: app.OutcomeFailed, Err: errors.New("denied")},
+		{Source: "big.torrent", Kind: app.OutcomeFailed, Err: errors.New("file too large")},
+	}}})
 	m = updated.(Model)
 	if cmd == nil {
 		t.Fatal("expected refresh command after importing torrent")
@@ -257,8 +261,9 @@ func TestImportFocusesNewTorrentAfterRefresh(t *testing.T) {
 	if m.pendingFocusID != "new" {
 		t.Fatalf("pendingFocusID = %q, want new", m.pendingFocusID)
 	}
-	if !strings.Contains(m.status, "1 failed") || !strings.Contains(m.errText, "bad.torrent") {
-		t.Fatalf("status=%q err=%q", m.status, m.errText)
+	view := ansi.Strip(renderView(m))
+	if !strings.Contains(view, "bad.torrent: denied") || !strings.Contains(view, "big.torrent: file too large") {
+		t.Fatalf("missing per-file failure reasons:\n%s", view)
 	}
 
 	updated, _ = m.Update(torrentsMsg{torrents: []models.Torrent{
@@ -1630,8 +1635,8 @@ func TestImportCommandPreservesPartialResultsAndInput(t *testing.T) {
 	m := Model{runtime: runtime}
 	updated, _ := m.Update(msg)
 	m = updated.(Model)
-	if m.pendingFocusID != "new" || !strings.Contains(m.status, "Imported 2 torrent file(s), 1 failed") || !strings.Contains(m.errText, "bad.torrent") {
-		t.Fatalf("focus=%q status=%q err=%q", m.pendingFocusID, m.status, m.errText)
+	if m.pendingFocusID != "new" || !strings.Contains(m.status, "Imported 2 torrent file(s), 1 failed") {
+		t.Fatalf("focus=%q status=%q", m.pendingFocusID, m.status)
 	}
 }
 
@@ -1642,9 +1647,18 @@ func TestImportShowsUnknownRemoteOutcomeWithoutCancellation(t *testing.T) {
 		{Source: "timed-out.torrent", Kind: app.OutcomeFailed, Err: context.DeadlineExceeded, RemoteOutcomeUnknown: true},
 		{Source: "added.torrent", Kind: app.OutcomeSuccess, TorrentCreatedID: "added"},
 	}}})
-	view := ansi.Strip(renderView(updated.(Model)))
-	if !strings.Contains(view, "timed-out.torrent: context deadline exceeded") || !strings.Contains(view, "Remote outcome unknown; not replayed") {
-		t.Fatalf("import timeout did not explain the uncertain outcome:\n%s", view)
+	m = updated.(Model)
+	view := ansi.Strip(renderView(m))
+	if !strings.Contains(view, "timed-out.torrent: context deadline exceeded") {
+		t.Fatalf("import timeout did not explain the failure:\n%s", view)
+	}
+	m.width = 80
+	updated, _ = m.Update(torrentsMsg{torrents: []models.Torrent{{ID: "added"}}})
+	m = updated.(Model)
+	updated, _ = m.Update(detailMsg{request: requestID{m.detailRequest.Generation}, id: "added"})
+	view = ansi.Strip(renderView(updated.(Model)))
+	if !strings.Contains(view, "Remote outcome unknown; not replayed") {
+		t.Fatalf("refresh hid the warning at 80 columns:\n%s", view)
 	}
 }
 

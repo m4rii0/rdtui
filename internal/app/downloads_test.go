@@ -39,7 +39,7 @@ func TestStartReopensActiveWithoutWaitingForObservation(t *testing.T) {
 				}
 				results := make(chan startResult, 1)
 				go func() {
-					started, err := c.startDownload(t.Context(), lease, PreparedDownload{URL: "queued", Filename: "queued"}, false)
+					started, _, err := c.startDownload(t.Context(), lease, PreparedDownload{URL: "queued", Filename: "queued"}, false)
 					results <- startResult{started, err}
 				}()
 				call := receive(t, b.starts)
@@ -108,11 +108,11 @@ func TestQueueLeaseIdentityRejectsForeignControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	foreign := QueueLease{ID: lease.ID + 1}
-	if _, err := c.startDownload(t.Context(), foreign, PreparedDownload{URL: "foreign"}, false); !errors.Is(err, ErrStaleQueue) {
+	if _, _, err := c.startDownload(t.Context(), foreign, PreparedDownload{URL: "foreign"}, false); !errors.Is(err, ErrStaleQueue) {
 		t.Fatal(err)
 	}
 	for _, bad := range []QueueLease{{}, foreign} {
-		if err := c.CancelQueued(t.Context(), bad, DownloadRef{}); !errors.Is(err, ErrStaleQueue) {
+		if _, err := c.CancelQueued(t.Context(), bad, DownloadRef{}); !errors.Is(err, ErrStaleQueue) {
 			t.Fatal(err)
 		}
 		if err := c.ReleaseQueue(bad); !errors.Is(err, ErrStaleQueue) {
@@ -121,7 +121,7 @@ func TestQueueLeaseIdentityRejectsForeignControl(t *testing.T) {
 	}
 	results := make(chan startResult, 1)
 	go func() {
-		s, e := c.startDownload(t.Context(), lease, PreparedDownload{URL: "url", Filename: "file"}, false)
+		s, _, e := c.startDownload(t.Context(), lease, PreparedDownload{URL: "url", Filename: "file"}, false)
 		results <- startResult{s, e}
 	}()
 	call := receive(t, b.starts)
@@ -132,7 +132,7 @@ func TestQueueLeaseIdentityRejectsForeignControl(t *testing.T) {
 	started := receive(t, results)
 	wrongRef := started.start.Snapshot.Ref
 	wrongRef.Generation++
-	if err := c.CancelQueued(t.Context(), lease, wrongRef); !errors.Is(err, ErrStaleDownload) {
+	if _, err := c.CancelQueued(t.Context(), lease, wrongRef); !errors.Is(err, ErrStaleDownload) {
 		t.Fatal(err)
 	}
 	if call.ctx.Err() != nil {
@@ -170,7 +170,7 @@ func TestQueueOldReferenceCannotCancelNextAdmission(t *testing.T) {
 	start := func() <-chan startResult {
 		results := make(chan startResult, 1)
 		go func() {
-			s, e := c.startDownload(t.Context(), lease, PreparedDownload{URL: "url", Filename: "file"}, false)
+			s, _, e := c.startDownload(t.Context(), lease, PreparedDownload{URL: "url", Filename: "file"}, false)
 			results <- startResult{s, e}
 		}()
 		return results
@@ -181,11 +181,14 @@ func TestQueueOldReferenceCannotCancelNextAdmission(t *testing.T) {
 	old := receive(t, results).start.Snapshot.Ref
 	results = start()
 	call = receive(t, b.starts)
-	if err := c.CancelQueued(t.Context(), lease, old); !errors.Is(err, ErrStaleDownload) {
+	if _, err := c.CancelQueued(t.Context(), lease, old); !errors.Is(err, ErrStaleDownload) {
 		t.Fatal("old ref controlled next admission", err)
 	}
 	if call.ctx.Err() != nil {
 		t.Fatal("old reference canceled next transfer")
+	}
+	if snapshot, err := c.CancelQueued(t.Context(), lease, DownloadRef{}); err != nil || snapshot.Ref != (DownloadRef{}) || call.ctx.Err() != nil {
+		t.Fatalf("absent reference controlled pending admission: %+v, %v", snapshot, err)
 	}
 	call.reply <- backendResult{download: models.ManagedDownload{GID: "new", Status: models.ManagedDownloadStatusComplete}}
 	if result := receive(t, results); result.err != nil {

@@ -348,11 +348,16 @@ snapshot and retry rather than starting another transfer.
 If aria2 exits, the queue reports why it stopped without reclassifying files
 that were already published.
 
-Quit or termination closes admission and cancels active work, with one shared
-two-second cleanup budget; cleanup errors are reported. An ambiguous aria2 start
-or unconfirmed transfer stop closes download admission conservatively: **restart
-the application before starting more downloads**. Ambiguous mutations are not
-automatically replayed.
+On Unix, overwriting a download publishes a private file accessible to its
+owner only; it does not inherit permissions or ACLs from the old destination.
+If those restrictions cannot be applied, the replacement fails without
+publishing the download.
+
+Quit, termination, or terminal hangup closes admission and cancels active work,
+with one shared two-second cleanup budget; cleanup errors are reported. An
+ambiguous aria2 start or unconfirmed transfer stop closes download admission
+conservatively: **restart the application before starting more downloads**.
+Ambiguous mutations are not automatically replayed.
 
 Shutdown stops and reaps the app-owned aria2 process directly, interrupting RPC
 waits without relying on a graceful shutdown request reaching a closing socket.

@@ -23,11 +23,11 @@ func renderFeedback(m Model, width int) string {
 	if m.errText != "" {
 		return oneLine(errorStyle.Render("✗ "+m.errText), width)
 	}
-	if issue := m.activityIssue(); issue != "" {
-		return oneLine(errorStyle.Render("✗ "+issue), width)
-	}
 	if m.flash.message != "" {
 		return oneLine(renderFlash(m), width)
+	}
+	if issue := m.activityIssue(); issue != "" {
+		return oneLine(errorStyle.Render("✗ "+issue), width)
 	}
 	if m.status != "" {
 		return oneLine(mutedStyle.Render("▸ "+m.status), width)

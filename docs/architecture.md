@@ -57,9 +57,10 @@ There are two cancellation levels:
    Internal queue cancellation cancels the owned transfer, not just observation.
    No new user-facing cancel shortcut is provided.
 
-The entry point uses `signal.NotifyContext` for interrupt and SIGTERM. Quit stops
-runtime admission; `closeSession` supplies a fresh background-derived **2-second
-deadline**, shared by application/backend closure and runtime draining.
+The entry point uses `signal.NotifyContext` for interrupt, SIGTERM, and terminal
+hangup (SIGHUP). Quit stops runtime admission; `closeSession` supplies a fresh
+background-derived **2-second deadline**, shared by application/backend closure
+and runtime draining.
 `Application.Close` stops its runtime before closing downloads and waiting for
 workers. Errors are joined and reported, including an expired cleanup deadline.
 Repeated closes wait on the same eventual completion; a timed-out caller does not
@@ -142,8 +143,10 @@ file that appears during transfer survives; with consent, the old file remains
 available until publication. The direct backend requires a complete HTTP `200`
 response, including empty and chunked responses. A partial `206` is not success.
 Publication checks for cancellation after preparing permissions and before the
-rename or link. On Linux and macOS, replacement preserves the destination's
-access ACL. On Windows, new files receive a protected copy of the destination
+rename or link. On Unix, replacements are private to the staging file's owner:
+only owner read/write bits can remain, and inherited access ACLs are removed.
+The destination may change before rename, so replacement never copies its
+permissions. On Windows, new files receive a protected copy of the destination
 folder's inherited file DACL at publication; later parent ACL changes do not
 propagate to that copy.
 

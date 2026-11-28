@@ -38,7 +38,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	debug.Init()
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
 	root := newRootCommand(ctx, stdout, commandHandlers{
 		runTUI:      func() error { return runTUI(ctx) },

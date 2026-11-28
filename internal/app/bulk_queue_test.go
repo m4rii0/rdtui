@@ -472,7 +472,7 @@ func TestQueueStopUnconfirmedRequiresRestart(t *testing.T) {
 	}
 	results := make(chan startResult, 1)
 	go func() {
-		s, e := r.c.startDownload(t.Context(), lease, PreparedDownload{URL: "url", Filename: "name"}, false)
+		s, _, e := r.c.startDownload(t.Context(), lease, PreparedDownload{URL: "url", Filename: "name"}, false)
 		results <- startResult{s, e}
 	}()
 	call := receive(t, r.b.starts)
@@ -483,7 +483,7 @@ func TestQueueStopUnconfirmedRequiresRestart(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := r.c.CancelQueued(ctx, lease, started.start.Snapshot.Ref); !errors.Is(err, ErrTransferStopUnconfirmed) {
+	if _, err := r.c.CancelQueued(ctx, lease, started.start.Snapshot.Ref); !errors.Is(err, ErrTransferStopUnconfirmed) {
 		t.Fatal(err)
 	}
 	receive(t, call.ctx.Done())
@@ -586,6 +586,59 @@ func TestQueueCancelDuringStart(t *testing.T) {
 	}
 	if err := r.c.ReleaseQueue(lease); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestQueueCancelDuringAdmissionKeepsExactResult(t *testing.T) {
+	for _, phase := range []string{"complete-at-admission", "complete-at-status", "rejected"} {
+		t.Run(phase, func(t *testing.T) {
+			r := newQueueRig(t, false)
+			secondStarted := make(chan struct{})
+			r.c.backend = queueStartBackend{Backend: r.b, start: func(ctx context.Context, req models.ManagedDownloadRequest) (models.ManagedDownload, error) {
+				result := models.ManagedDownload{GID: "reused", Status: models.ManagedDownloadStatusComplete}
+				if req.Filename == "file0" {
+					return result, nil
+				}
+				close(secondStarted)
+				// Do not answer until the queue's admission waiter has left
+				// without a snapshot and cleanup has canceled the transfer.
+				<-ctx.Done()
+				if phase == "rejected" {
+					return models.ManagedDownload{}, errors.New("start rejected")
+				}
+				if phase == "complete-at-status" {
+					result.Status = models.ManagedDownloadStatusActive
+				}
+				return result, nil
+			}}
+			id := r.start(t, 3)
+			receive(t, secondStarted)
+			prior, _ := r.c.Current()
+			if err := r.q.Cancel(id); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "complete-at-status" {
+				receive(t, r.b.statuses).reply <- backendResult{download: models.ManagedDownload{Status: models.ManagedDownloadStatusComplete}}
+			}
+			s := finishQueue(t, r, id)
+			if s.Items[0].Outcome.Kind != OutcomeSuccess || s.Items[2].Outcome.Kind != OutcomeCanceled || s.StopErr != nil {
+				t.Fatalf("unexpected queue outcomes: %+v", s)
+			}
+			second := s.Items[1].Outcome
+			if phase == "rejected" {
+				if second.Kind != OutcomeCanceled || !errors.Is(second.Err, context.Canceled) || s.Download != nil {
+					t.Fatalf("rejected start inherited prior result: %+v, %+v", second, s.Download)
+				}
+				return
+			}
+			if second.Kind != OutcomeSuccess || second.Err != nil || second.URL != "https://example.com/1" {
+				t.Fatalf("lost confirmed publication: %+v", second)
+			}
+			if s.Download == nil || s.Download.Ref.Generation <= prior.Ref.Generation || s.Download.Ref.GID != prior.Ref.GID ||
+				s.Download.Download.Filename != "file1" || !s.Download.Download.IsComplete() {
+				t.Fatalf("published the wrong transfer: %+v (prior %+v)", s.Download, prior)
+			}
+		})
 	}
 }
 
