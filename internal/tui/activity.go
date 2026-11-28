@@ -150,10 +150,27 @@ func renderBatchFooter(defs []shortcutDef, m Model, width int) string {
 }
 
 func finishWorkbench(m Model, lines []string, width int) string {
-	content := strings.Split(strings.Join(lines, "\n"), "\n")
+	height := 0
+	capacity := max(1, len(lines))
 	if m.height > 0 {
-		content = fitLines(content, max(1, m.height-6))
+		height = max(1, m.height-6)
+		capacity = height
 	}
+	content := make([]string, 0, capacity+4)
+blocks:
+	for _, block := range lines {
+		for line := range strings.SplitSeq(block, "\n") {
+			if height > 0 && len(content) == height {
+				content[height-1] = mutedStyle.Render("...")
+				break blocks
+			}
+			content = append(content, line)
+		}
+	}
+	if len(content) == 0 {
+		content = append(content, "")
+	}
+	content = fitLines(content, height)
 	content = append(content, renderActivity(m, width), renderFeedback(m, width), dividerLine(width), activityFooter(m, width))
 	for i := range content {
 		content[i] = oneLine(content[i], width)

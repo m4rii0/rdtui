@@ -1128,7 +1128,7 @@ func TestBulkCleanupDefaultsAndManualToggle(t *testing.T) {
 	m.bulk.CleanupCursor = 1
 	updated, _ = m.Update(tea.KeyPressMsg{Code: ' ', Text: " "})
 	m = updated.(Model)
-	if !m.bulk.CleanupSelected["b"] || !m.bulk.hasRiskyCleanupSelection() {
+	if !m.bulk.CleanupSelected["b"] || !m.bulk.hasRiskyCleanupSelection(m.bulk.torrentOutcomes()) {
 		t.Fatal("partial torrent should be manually toggleable and risky")
 	}
 }

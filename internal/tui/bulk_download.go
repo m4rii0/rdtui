@@ -500,63 +500,51 @@ func (b *bulkDownloadState) canceledCount() int {
 	return count
 }
 
-func (b *bulkDownloadState) filesForTorrent(id string) []bulkQueueItem {
-	if b == nil {
-		return nil
-	}
-	items := make([]bulkQueueItem, 0)
-	for _, item := range b.Items {
-		if item.TorrentID == id {
-			items = append(items, item)
-		}
-	}
-	return items
+type torrentFileCounts struct {
+	success, failed, skipped, pending, canceled int
 }
 
-func (b *bulkDownloadState) torrentOutcome(id string) string {
-	items := b.filesForTorrent(id)
-	if len(items) == 0 {
-		return "skipped"
-	}
-	success := 0
-	failed := 0
-	skipped := 0
-	pending := 0
-	canceled := 0
-	for _, item := range items {
+func (b *bulkDownloadState) torrentOutcomes() map[string]torrentFileCounts {
+	outcomes := make(map[string]torrentFileCounts, len(b.Plans))
+	for _, item := range b.Items {
+		counts := outcomes[item.TorrentID]
 		switch item.Status {
 		case bulkFileSuccess:
-			success++
+			counts.success++
 		case bulkFileFailed:
-			failed++
+			counts.failed++
 		case bulkFileSkipped:
-			skipped++
+			counts.skipped++
 		case bulkFileCanceled:
-			canceled++
+			counts.canceled++
 		default:
-			pending++
+			counts.pending++
 		}
+		outcomes[item.TorrentID] = counts
 	}
-	if pending > 0 {
-		return "pending"
-	}
-	if success == len(items) {
-		return "complete"
-	}
-	if success > 0 {
-		return fmt.Sprintf("partial: %d/%d files failed", failed+skipped+canceled, len(items))
-	}
-	if failed > 0 {
-		return "failed"
-	}
-	if canceled > 0 {
-		return "canceled"
-	}
-	return "skipped"
+	return outcomes
 }
 
-func (b *bulkDownloadState) torrentCleanupSafe(id string) bool {
-	return b.torrentOutcome(id) == "complete"
+func (c torrentFileCounts) complete() bool {
+	return c.success > 0 && c.failed+c.skipped+c.pending+c.canceled == 0
+}
+
+func (c torrentFileCounts) label() string {
+	switch {
+	case c.pending > 0:
+		return "pending"
+	case c.complete():
+		return "complete"
+	case c.success > 0:
+		incomplete := c.failed + c.skipped + c.canceled
+		return fmt.Sprintf("partial: %d/%d files failed", incomplete, c.success+incomplete)
+	case c.failed > 0:
+		return "failed"
+	case c.canceled > 0:
+		return "canceled"
+	default:
+		return "skipped"
+	}
 }
 
 func (b *bulkDownloadState) initCleanupSelection() {
@@ -565,8 +553,9 @@ func (b *bulkDownloadState) initCleanupSelection() {
 	}
 	b.CleanupInitialized = true
 	b.CleanupSelected = map[string]bool{}
+	outcomes := b.torrentOutcomes()
 	for _, plan := range b.Plans {
-		if b.torrentCleanupSafe(plan.ID) {
+		if outcomes[plan.ID].complete() {
 			b.CleanupSelected[plan.ID] = true
 		}
 	}
@@ -614,12 +603,9 @@ func (b *bulkDownloadState) cleanupSelectedIDs() []string {
 	return ids
 }
 
-func (b *bulkDownloadState) hasRiskyCleanupSelection() bool {
-	if b == nil {
-		return false
-	}
+func (b *bulkDownloadState) hasRiskyCleanupSelection(outcomes map[string]torrentFileCounts) bool {
 	for _, plan := range b.Plans {
-		if b.CleanupSelected[plan.ID] && !b.torrentCleanupSafe(plan.ID) {
+		if b.CleanupSelected[plan.ID] && !outcomes[plan.ID].complete() {
 			return true
 		}
 	}
@@ -814,6 +800,7 @@ func renderBulkCleanupPopup(m Model) string {
 	}
 	visibleH := max(1, popupW/3-9)
 	start, end := fileListWindow(len(m.bulk.Plans), m.bulk.CleanupCursor, visibleH)
+	outcomes := m.bulk.torrentOutcomes()
 	for idx := start; idx < end; idx++ {
 		plan := m.bulk.Plans[idx]
 		cursor := "  "
@@ -824,7 +811,7 @@ func renderBulkCleanupPopup(m Model) string {
 		if m.bulk.CleanupSelected[plan.ID] {
 			marker = okStyle.Render("[✓]")
 		}
-		outcome := m.bulk.torrentOutcome(plan.ID)
+		outcome := outcomes[plan.ID].label()
 		outcomeStyle := mutedStyle
 		if outcome == "complete" {
 			outcomeStyle = okStyle
@@ -836,7 +823,7 @@ func renderBulkCleanupPopup(m Model) string {
 		label := fmt.Sprintf("%s  %s", truncateLine(plan.Name, max(8, innerW-24)), outcomeStyle.Render(outcome))
 		lines = append(lines, fmt.Sprintf("%s%s %s", cursor, marker, truncateLine(label, innerW-8)))
 	}
-	if m.bulk.hasRiskyCleanupSelection() {
+	if m.bulk.hasRiskyCleanupSelection(outcomes) {
 		lines = append(lines, "", warnStyle.Render("  Warning: selected torrents include incomplete downloads."))
 	}
 	if m.errText != "" {
@@ -982,7 +969,14 @@ func bulkQueueVisibleRows(termH int) int {
 }
 
 func renderBulkSummaryPanel(m Model, width int) string {
-	success, failed, skipped := m.bulk.resultCounts()
+	outcomes := m.bulk.torrentOutcomes()
+	var success, failed, skipped, canceled int
+	for _, counts := range outcomes {
+		success += counts.success
+		failed += counts.failed
+		skipped += counts.skipped
+		canceled += counts.canceled
+	}
 	stats := []string{
 		sectionTitle("Bulk Download Summary"),
 		"",
@@ -992,11 +986,11 @@ func renderBulkSummaryPanel(m Model, width int) string {
 		fmt.Sprintf("  %s  %s", mutedStyle.Render("Skipped:    "), warnStyle.Render(fmt.Sprintf("%d", skipped))),
 		"",
 	}
-	if canceled := m.bulk.canceledCount(); canceled > 0 {
+	if canceled > 0 {
 		stats = append(stats, fmt.Sprintf("  %s  %d", mutedStyle.Render("Canceled:   "), canceled), "")
 	}
 	for _, plan := range m.bulk.Plans {
-		outcome := m.bulk.torrentOutcome(plan.ID)
+		outcome := outcomes[plan.ID].label()
 		stats = append(stats, fmt.Sprintf("  %s %s", mutedStyle.Render("▸"), truncateLine(fmt.Sprintf("%s - %s", plan.Name, outcome), width-6)))
 	}
 	stats = append(stats, "", mutedStyle.Render("  Press x to clean up source torrents."))

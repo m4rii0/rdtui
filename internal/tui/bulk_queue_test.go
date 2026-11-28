@@ -131,14 +131,14 @@ func TestBulkCleanupUsesTerminalOutcomes(t *testing.T) {
 	if m.mode != modeBulkCleanup || !m.bulk.CleanupSelected["a"] || m.bulk.CleanupSelected["b"] {
 		t.Fatal("cleanup did not default to fully successful torrents")
 	}
-	if !strings.Contains(m.bulk.torrentOutcome("b"), "partial") {
+	if !strings.Contains(m.bulk.torrentOutcomes()["b"].label(), "partial") {
 		t.Fatal("missing partial label")
 	}
 	m.bulk.CleanupCursor = 1
 	updated, _ = m.Update(tea.KeyPressMsg{Code: ' ', Text: " "})
 	m = updated.(Model)
 	m, _ = updateQueue(m, s.snapshot)
-	if !m.bulk.CleanupSelected["b"] || !m.bulk.hasRiskyCleanupSelection() {
+	if !m.bulk.CleanupSelected["b"] || !m.bulk.hasRiskyCleanupSelection(m.bulk.torrentOutcomes()) {
 		t.Fatal("snapshot reset manual cleanup toggle")
 	}
 	updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
@@ -231,7 +231,8 @@ func TestBulkCleanupCanceledAndSkippedNotPreselected(t *testing.T) {
 	s.snapshot.Items[1].Outcome = &app.ItemOutcome{TorrentID: "b", Kind: app.OutcomeSkipped}
 	m, _ = updateQueue(m, s.snapshot)
 	m.bulk.initCleanupSelection()
-	if len(m.bulk.CleanupSelected) != 0 || m.bulk.torrentOutcome("a") != "canceled" || m.bulk.torrentOutcome("b") != "skipped" {
+	outcomes := m.bulk.torrentOutcomes()
+	if len(m.bulk.CleanupSelected) != 0 || outcomes["a"].label() != "canceled" || outcomes["b"].label() != "skipped" {
 		t.Fatal("unsafe cleanup defaults")
 	}
 	if label := bulkQueueStatusLabel(m.bulk.Items[0].Status); label != "canceled" {

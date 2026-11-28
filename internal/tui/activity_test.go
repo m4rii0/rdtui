@@ -68,6 +68,25 @@ func TestActivityStrip(t *testing.T) {
 	}
 }
 
+func TestDetailViewKeepsActivityWhenContentIsClipped(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.width, m.height = modeDetail, 120, 16
+	m.detail = &models.TorrentInfo{
+		Filename: "example.torrent",
+		Files:    []models.TorrentFile{{Path: "hidden-by-viewport.mkv"}},
+	}
+
+	view := ansi.Strip(renderView(m))
+	for _, want := range []string{"Torrent Details", "...", "No active download", "a activity"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("clipped detail missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "hidden-by-viewport.mkv") {
+		t.Fatalf("clipped file was displayed:\n%s", view)
+	}
+}
+
 func TestActivityNavigation(t *testing.T) {
 	for _, base := range []mode{modeMain, modeDetail} {
 		m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
