@@ -70,6 +70,7 @@ jobs:
     env:
       NEW_VERSION: ${{ needs.prepare.outputs.new_version }}
       CHANNEL: ${{ inputs.channel }}
+      GOTOOLCHAIN: local
 
     steps:
       - name: Checkout
