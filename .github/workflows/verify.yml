@@ -12,7 +12,6 @@ permissions:
 # Bound each test package so a regression fails instead of stalling CI.
 env:
   GOFLAGS: -timeout=2m
-  GOTOOLCHAIN: local
 
 jobs:
   verify:
