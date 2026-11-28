@@ -193,3 +193,36 @@ func TestBrowserCtrlAIgnoresPreviousDirectoryWhileLoadingAndOnError(t *testing.T
 		t.Fatalf("Ctrl+A after a directory error changed the import selection: %v", got)
 	}
 }
+
+func TestBrowserPathConfirmationRetriesFailedRead(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "not-yet-created")
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode, m.browser = modeFileBrowser, newFileBrowser(dir)
+	m, read := uxRune(m, '/')
+	failed := read().(browserReadDirMsg)
+	if failed.err == nil {
+		t.Fatal("fixture unexpectedly read the missing directory")
+	}
+	updated, _ := m.Update(failed)
+	m = updated.(Model)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "found.torrent"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	m, retry := uxPress(m, enter)
+	if retry == nil {
+		t.Fatal("confirmation reused a completed directory read failure")
+	}
+	m, duplicate := uxPress(m, enter)
+	if duplicate != nil {
+		t.Fatal("confirmation restarted an in-flight retry")
+	}
+	updated, _ = m.Update(retry())
+	m, duplicate = uxPress(updated.(Model), enter)
+	if duplicate != nil || m.browser.Err != "" || len(m.browser.Entries) != 2 || m.browser.Entries[1].Name != "found.torrent" {
+		t.Fatalf("confirmation did not reuse the successful read: error=%q entries=%v", m.browser.Err, m.browser.Entries)
+	}
+}

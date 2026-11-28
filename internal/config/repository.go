@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -62,6 +63,11 @@ func validateEndpoint(setting, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") {
 		return fmt.Errorf("%s must be an absolute HTTP(S) base URL without credentials, query or fragment", setting)
+	}
+	if port := u.Port(); port != "" {
+		if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+			return fmt.Errorf("%s must use a port from 1 to 65535", setting)
+		}
 	}
 	return nil
 }

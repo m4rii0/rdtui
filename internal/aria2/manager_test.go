@@ -191,7 +191,7 @@ func TestRPCAdapterGatedWriteInterruption(t *testing.T) {
 			go func() {
 				defer close(finished)
 				if mode == "manager-shutdown" {
-					_, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{URL: "https://example.com/file"})
+					_, err := m.StartDownload(t.Context(), lifecycleRequest(t))
 					callDone <- err
 				} else {
 					_, err := rpc.AddURI([]string{"https://example.com/file"}, nil)
@@ -558,14 +558,19 @@ func (f *fakeProcess) Wait() error {
 
 func (f *fakeProcess) Kill() error {
 	f.killed.Store(true)
-	f.once.Do(func() { f.waitCh <- nil; close(f.waitCh) })
+	f.exit(nil)
 	return nil
+}
+
+func (f *fakeProcess) exit(err error) {
+	f.once.Do(func() { f.waitCh <- err; close(f.waitCh) })
 }
 
 // Only the external RPC/process boundary is replaced: admission and worker
 // ownership run through the real manager. Close interrupts blocked RPC calls.
 type lifecycleRPC struct {
 	closed    chan struct{}
+	closeGate <-chan struct{}
 	closeOnce sync.Once
 	proc      *fakeProcess
 	add       func() (arigo.GID, error)
@@ -601,7 +606,20 @@ func (r *lifecycleRPC) GetVersion() (arigo.VersionInfo, error) {
 	return arigo.VersionInfo{Version: "1"}, nil
 }
 func (r *lifecycleRPC) Shutdown() error { return r.proc.Kill() }
-func (r *lifecycleRPC) Close() error    { r.closeOnce.Do(func() { close(r.closed) }); return nil }
+func (r *lifecycleRPC) Close() error {
+	r.closeOnce.Do(func() {
+		if r.closeGate != nil {
+			<-r.closeGate
+		}
+		close(r.closed)
+	})
+	return nil
+}
+
+func lifecycleRequest(t *testing.T) models.ManagedDownloadRequest {
+	t.Helper()
+	return models.ManagedDownloadRequest{URL: "https://example.com/file", Dir: t.TempDir(), Filename: "file"}
+}
 
 func runningManager(t *testing.T, r *lifecycleRPC) *Manager {
 	t.Helper()
@@ -630,25 +648,34 @@ func expiredContext(t *testing.T) context.Context {
 	return ctx
 }
 
-func blockedStart(t *testing.T) (*Manager, *lifecycleRPC, chan struct{}, <-chan error) {
+func blockedStart(t *testing.T) (*Manager, *lifecycleRPC, func(), <-chan error) {
 	t.Helper()
 	entered, release := make(chan struct{}), make(chan struct{})
 	r := &lifecycleRPC{}
 	r.add = func() (arigo.GID, error) { close(entered); <-r.closed; <-release; return arigo.GID{}, io.EOF }
 	m := runningManager(t, r)
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	req := lifecycleRequest(t)
 	result := make(chan error, 1)
 	go func() {
-		_, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{URL: "https://example.com/file"})
+		_, err := m.StartDownload(t.Context(), req)
 		result <- err
 	}()
-	<-entered
-	return m, r, release, result
+	select {
+	case <-entered:
+	case err := <-result:
+		t.Fatalf("start returned before reaching the add gate: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("start did not reach the add gate")
+	}
+	return m, r, unblock, result
 }
 
 func TestStartRacingWithShutdown(t *testing.T) {
 	m, _, release, result := blockedStart(t)
 	firstCloseErr := m.Shutdown(expiredContext(t))
-	close(release)
+	release()
 	if !errors.Is(firstCloseErr, context.DeadlineExceeded) {
 		t.Fatal(firstCloseErr)
 	}
@@ -678,7 +705,7 @@ func TestConcurrentShutdown(t *testing.T) {
 	for range callers {
 		go func() { results <- m.Shutdown(t.Context()) }()
 	}
-	close(release)
+	release()
 	for range callers {
 		if err := <-results; err != nil {
 			t.Fatal(err)
@@ -695,11 +722,11 @@ func TestShutdownDeadlineCanBeRetried(t *testing.T) {
 	m, _, release, result := blockedStart(t)
 	firstCloseErr := m.Shutdown(expiredContext(t))
 	if !errors.Is(firstCloseErr, context.DeadlineExceeded) {
-		close(release)
+		release()
 		t.Fatal(firstCloseErr)
 	}
 	_, startErr := m.StartDownload(t.Context(), models.ManagedDownloadRequest{})
-	close(release)
+	release()
 	<-result
 	secondCloseErr := m.Shutdown(t.Context())
 	if secondCloseErr != nil {
@@ -726,7 +753,7 @@ func TestTransferContextCancelsOwnedGID(t *testing.T) {
 	}
 	m := runningManager(t, r)
 	ctx, cancel := context.WithCancel(t.Context())
-	started, err := m.StartDownload(ctx, models.ManagedDownloadRequest{})
+	started, err := m.StartDownload(ctx, lifecycleRequest(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,6 +778,59 @@ func TestTransferContextCancelsOwnedGID(t *testing.T) {
 	}
 }
 
+type statusWaitContext struct {
+	context.Context
+	waiting func()
+}
+
+func (ctx statusWaitContext) Done() <-chan struct{} {
+	ctx.waiting()
+	return ctx.Context.Done()
+}
+
+func TestStatusWaiterWakesOnConfirmedRemoval(t *testing.T) {
+	queried, waiting := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	r := &lifecycleRPC{}
+	r.status = func(gid string) (arigo.Status, error) {
+		if calls.Add(1) == 1 {
+			close(queried)
+			<-r.closed
+			return arigo.Status{}, io.ErrClosedPipe
+		}
+		return arigo.Status{GID: gid, Status: "removed"}, nil
+	}
+	m := runningManager(t, r)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, err := m.StartDownload(ctx, lifecycleRequest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	waiter := statusWaitContext{Context: deadline, waiting: sync.OnceFunc(func() { close(waiting) })}
+	result := make(chan error, 1)
+	go func() {
+		d, err := m.DownloadStatus(waiter, started.GID)
+		if err == nil && d.Status != models.ManagedDownloadStatusRemoved {
+			err = fmt.Errorf("status = %v, want removed", d)
+		}
+		result <- err
+	}()
+	for _, ready := range []<-chan struct{}{queried, waiting} {
+		select {
+		case <-ready:
+		case <-deadline.Done():
+			t.Fatal("status waiter did not join the stalled query")
+		}
+	}
+	cancel()
+	if err := <-result; err != nil {
+		t.Fatalf("status waiter did not get confirmed removal before transport interruption: %v", err)
+	}
+}
+
 func TestAdmittedGIDSurvivesStatusError(t *testing.T) {
 	r := &lifecycleRPC{status: func(string) (arigo.Status, error) { return arigo.Status{}, io.EOF }}
 	m := runningManager(t, r)
@@ -768,7 +848,7 @@ func TestAdmittedGIDSurvivesStatusError(t *testing.T) {
 func TestUncertainAddURIClosesAdmission(t *testing.T) {
 	r := &lifecycleRPC{add: func() (arigo.GID, error) { return arigo.GID{}, io.EOF }}
 	m := runningManager(t, r)
-	_, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{})
+	_, err := m.StartDownload(t.Context(), lifecycleRequest(t))
 	if !errors.Is(err, download.ErrUncertainStart) {
 		t.Fatalf("ambiguous start: %v", err)
 	}
@@ -786,9 +866,10 @@ func TestUncertainAddURIClosesAdmission(t *testing.T) {
 
 func TestStartExplicitRejectionKeepsAdmission(t *testing.T) {
 	r := &lifecycleRPC{add: func() (arigo.GID, error) { return arigo.GID{}, rpc2.ServerError("rejected") }}
+	req := lifecycleRequest(t)
 	m := runningManager(t, r)
 	for range 2 {
-		_, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{})
+		_, err := m.StartDownload(t.Context(), req)
 		if err == nil || errors.Is(err, download.ErrClosed) || errors.Is(err, download.ErrUncertainStart) {
 			t.Fatalf("explicit rejection: %v", err)
 		}
@@ -837,6 +918,61 @@ func TestStartShutdownInterruptsStartupDial(t *testing.T) {
 	}
 }
 
+type gatedReadinessRPC struct {
+	fakeRPCClient
+	version func() (arigo.VersionInfo, error)
+}
+
+func (r *gatedReadinessRPC) GetVersion() (arigo.VersionInfo, error) { return r.version() }
+
+func TestStartupCancellationReapsProcessWithRPCBlocked(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(binary)
+	proc := newFakeProcess()
+	m.makeProcess = func(string, []string) (process, error) { return proc, nil }
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	rpc := &gatedReadinessRPC{version: func() (arigo.VersionInfo, error) {
+		close(entered)
+		<-release
+		return arigo.VersionInfo{}, io.ErrClosedPipe
+	}}
+	m.dial = func(context.Context, string, string) (rpcClient, error) { return rpc, nil }
+	t.Cleanup(func() {
+		unblock()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := m.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, err := m.StartDownload(ctx, models.ManagedDownloadRequest{}); result <- err }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("startup did not reach the blocked readiness RPC")
+	}
+	m.mu.Lock()
+	reaped := m.waitDone
+	m.mu.Unlock()
+	cancel()
+	select {
+	case <-reaped:
+	case <-time.After(time.Second):
+		t.Fatal("startup could not reap the process with RPC blocked")
+	}
+	unblock()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
 func TestTransferContextCanceledDuringAddIsUncertain(t *testing.T) {
 	entered := make(chan struct{})
 	r := &lifecycleRPC{}
@@ -844,7 +980,8 @@ func TestTransferContextCanceledDuringAddIsUncertain(t *testing.T) {
 	m := runningManager(t, r)
 	ctx, cancel := context.WithCancel(t.Context())
 	result := make(chan error, 1)
-	go func() { _, err := m.StartDownload(ctx, models.ManagedDownloadRequest{}); result <- err }()
+	req := lifecycleRequest(t)
+	go func() { _, err := m.StartDownload(ctx, req); result <- err }()
 	<-entered
 	cancel()
 	if err := <-result; !errors.Is(err, download.ErrUncertainStart) {
@@ -856,24 +993,50 @@ func TestTransferContextCanceledDuringAddIsUncertain(t *testing.T) {
 }
 
 func TestStartConfirmedProcessExitIsBackendLost(t *testing.T) {
-	r := &lifecycleRPC{}
-	m := runningManager(t, r)
-	started, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.mu.Lock()
-	waitDone := m.waitDone
-	m.mu.Unlock()
-	_ = r.proc.Kill()
-	<-waitDone
-	_, err = m.DownloadStatus(t.Context(), started.GID)
-	if !errors.Is(err, download.ErrBackendLost) {
-		t.Fatalf("confirmed termination: %v", err)
-	}
-	_, err = m.StartDownload(t.Context(), models.ManagedDownloadRequest{})
-	if !errors.Is(err, download.ErrBackendLost) {
-		t.Fatalf("restarted lost backend: %v", err)
+	for _, want := range []arigo.DownloadStatus{"active", "complete", "error"} {
+		t.Run(string(want), func(t *testing.T) {
+			rpcRelease := make(chan struct{})
+			defer close(rpcRelease)
+			r := &lifecycleRPC{closeGate: rpcRelease}
+			r.status = func(gid string) (arigo.Status, error) {
+				if want == "complete" {
+					if err := os.WriteFile(filepath.Join(r.options.Dir, r.options.Out), []byte("published"), 0o600); err != nil {
+						return arigo.Status{}, err
+					}
+				}
+				return arigo.Status{GID: gid, Status: want}, nil
+			}
+			m := runningManager(t, r)
+			started, err := m.StartDownload(t.Context(), lifecycleRequest(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := m.DownloadStatus(t.Context(), started.GID)
+			if err != nil || before.Status != models.ManagedDownloadStatus(want) {
+				t.Fatal(before, err)
+			}
+			m.mu.Lock()
+			waitDone := m.waitDone
+			m.mu.Unlock()
+			exitErr := errors.New("aria2 crashed")
+			r.proc.exit(exitErr)
+			select {
+			case <-waitDone:
+			case <-time.After(time.Second):
+				t.Fatal("process reaping was held up by the RPC transport")
+			}
+			after, err := m.DownloadStatus(t.Context(), started.GID)
+			if !errors.Is(err, download.ErrBackendLost) || !errors.Is(err, ErrProcessExited) || !errors.Is(err, exitErr) {
+				t.Fatalf("confirmed termination cause lost: %v", err)
+			}
+			if before.IsTerminal() && after != before {
+				t.Fatalf("terminal cache changed: before=%+v after=%+v", before, after)
+			}
+			_, err = m.StartDownload(t.Context(), models.ManagedDownloadRequest{})
+			if !errors.Is(err, download.ErrBackendLost) || !errors.Is(err, exitErr) {
+				t.Fatalf("restarted lost backend or dropped its exit cause: %v", err)
+			}
+		})
 	}
 }
 
@@ -942,7 +1105,13 @@ func TestAria2PublishesOnlyTheCompletedStagedFile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			r := &lifecycleRPC{}
+			ready := make(chan struct{})
 			r.status = func(gid string) (arigo.Status, error) {
+				select {
+				case <-ready:
+				case <-r.closed:
+					return arigo.Status{}, io.ErrClosedPipe
+				}
 				return arigo.Status{GID: gid, Status: arigo.DownloadStatus(tc.terminal),
 					Dir: r.options.Dir, Files: []arigo.File{{Path: filepath.Join(r.options.Dir, r.options.Out)}}}, nil
 			}
@@ -966,6 +1135,7 @@ func TestAria2PublishesOnlyTheCompletedStagedFile(t *testing.T) {
 			if tc.cancel {
 				cancel()
 			}
+			close(ready)
 			var wg sync.WaitGroup
 			for range 4 {
 				wg.Go(func() {

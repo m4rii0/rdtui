@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && (!linux || android) && (!darwin || ios)
 
 package aria2
 

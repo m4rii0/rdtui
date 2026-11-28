@@ -111,6 +111,8 @@ func TestInteractiveSessionStopsAdmissionAndDrains(t *testing.T) {
 				for _, key := range []string{"HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"} {
 					t.Setenv(key, t.TempDir())
 				}
+				t.Setenv("RDTUI_API_BASE_URL", "")
+				t.Setenv("RDTUI_OAUTH_BASE_URL", "")
 				synctest.Test(t, func(t *testing.T) {
 					parent, signal := context.WithCancel(t.Context())
 					defer signal()
@@ -194,6 +196,7 @@ func TestPrintVersionPropagatesWriteError(t *testing.T) {
 }
 
 func TestRunReturnsErrorWhenVersionOutputFails(t *testing.T) {
+	t.Setenv("RDTUI_DEBUG", "")
 	var stderr bytes.Buffer
 	want := errors.New("output unavailable")
 	if code := run([]string{"--version"}, failingWriter{err: want}, &stderr); code != 1 {
@@ -205,6 +208,7 @@ func TestRunReturnsErrorWhenVersionOutputFails(t *testing.T) {
 }
 
 func TestRunPreservesUsageExitCodeWhenStderrFails(t *testing.T) {
+	t.Setenv("RDTUI_DEBUG", "")
 	var stdout bytes.Buffer
 	stderr := failingWriter{err: errors.New("stderr unavailable")}
 	if code := run([]string{"update", "--unknown"}, &stdout, stderr); code != 2 {

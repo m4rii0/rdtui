@@ -115,7 +115,12 @@ func (m *Model) sessionAvailable(session *models.AuthSession) tea.Cmd {
 	m.resetInput()
 	m.status = "Authenticated as " + session.User.Username
 	m.errText = ""
-	return tea.Batch(m.refresh(), m.pollBulkQueue(), m.pollDownload())
+	var admissionFeedback tea.Cmd
+	if m.admissionErr != nil {
+		admissionFeedback = m.setFlash(flashWarn, "Download start failed: "+m.admissionErr.Error())
+		m.admissionErr = nil
+	}
+	return tea.Batch(m.refresh(), m.pollBulkQueue(), m.pollDownload(), admissionFeedback)
 }
 
 func (m *Model) pollDevice() tea.Cmd {

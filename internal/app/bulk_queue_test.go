@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -397,21 +398,36 @@ func TestQueueUncertainStartCancelsRemaining(t *testing.T) {
 }
 
 func TestQueueBackendLossAbandonsUnstartedItems(t *testing.T) {
-	for _, phase := range []string{"admission", "status"} {
+	for _, phase := range []string{"admission", "status", "cached-success", "cached-failure"} {
 		t.Run(phase, func(t *testing.T) {
 			r := newQueueRig(t, false)
 			id := r.start(t, 3)
 			receive(t, r.prepared)
 			cause := fmt.Errorf("process exited: %w", download.ErrBackendLost)
-			if phase == "admission" {
+			switch phase {
+			case "admission":
 				receive(t, r.b.starts).reply <- backendResult{err: cause}
-			} else {
+			default:
 				r.admit(t, 0)
-				receive(t, r.b.statuses).reply <- backendResult{err: cause}
+				var observed models.ManagedDownload
+				if phase == "cached-success" {
+					observed.Status = models.ManagedDownloadStatusComplete
+				} else if phase == "cached-failure" {
+					observed.Status, observed.ErrorMessage = models.ManagedDownloadStatusError, "staged publication failed"
+				}
+				receive(t, r.b.statuses).reply <- backendResult{download: observed, err: cause}
 			}
 			s := finishQueue(t, r, id)
-			if first := s.Items[0].Outcome; first.Kind != OutcomeFailed || !errors.Is(first.Err, cause) {
+			first := s.Items[0].Outcome
+			if phase == "cached-success" {
+				if first.Kind != OutcomeSuccess || first.Err != nil || !s.Download.Download.IsComplete() {
+					t.Fatalf("backend loss overwrote completed transfer: %+v (%+v)", first, s.Download)
+				}
+			} else if first.Kind != OutcomeFailed || !errors.Is(first.Err, cause) {
 				t.Fatal(first)
+			}
+			if phase == "cached-failure" && !strings.Contains(first.Err.Error(), "staged publication failed") {
+				t.Fatalf("cached transfer failure lost: %v", first.Err)
 			}
 			for _, item := range s.Items[1:] {
 				if item.Outcome.Kind != OutcomeCanceled || item.Outcome.RemoteOutcomeUnknown {

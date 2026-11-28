@@ -33,7 +33,7 @@ All code, opinions, design decisions, and documentation in this repository are m
 
 ## Requirements
 
-- Go 1.27.2+; `mise install` uses the same Go toolchain as CI.
+- Go 1.27.4+; `mise install` uses the same Go toolchain as CI.
 - A Real-Debrid account
 - `aria2c` installed on `PATH` only if you want to use the optional `aria2` download backend
 
@@ -70,6 +70,8 @@ Both channels run verification and race tests before building the six platform
 binaries, checking their embedded version, generating checksums, and attesting
 the binaries and checksums with GitHub artifact attestations.
 Only then does the workflow create and push the tag and publish the release.
+Retrying publication for an older stable tag does not make it `latest` if a
+newer stable release has already been published.
 The final stable release is rebuilt, not promoted from an RC's existing assets:
 select the same tested commit/ref when publishing it, and ensure the target
 stable version has not advanced since testing.

@@ -108,7 +108,11 @@ func TestDeviceRecoveryDoesNotChangePrivateTokenPrecedenceOnRestart(t *testing.T
 
 func TestInvalidOAuthSuccessNeverOverwritesAuthFile(t *testing.T) {
 	for _, stage := range []string{"refresh", "exchange"} {
-		for _, body := range []string{`{}`, `{"access_token":"new","refresh_token":"new-refresh","expires_in":0}`} {
+		for _, body := range []string{
+			`{}`,
+			`{"access_token":"new","refresh_token":"new-refresh","expires_in":0}`,
+			`{"access_token":"abc,def","refresh_token":"new-refresh","expires_in":3600}`,
+		} {
 			t.Run(stage+"/"+body, func(t *testing.T) {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {

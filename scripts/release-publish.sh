@@ -36,9 +36,20 @@ assets=(bin/rdtui-* bin/checksums.txt)
 if gh release view "$NEW_VERSION" >/dev/null 2>&1; then
   gh release upload "$NEW_VERSION" "${assets[@]}" --clobber
 else
-  release_flags=(--latest)
+  release_flags=(--latest=false)
   if [[ "$CHANNEL" == rc ]]; then
-    release_flags=(--prerelease --latest=false)
+    release_flags+=(--prerelease)
+  else
+    # Tags alone don't tell us whether a newer stable release was published.
+    # Look across all pages, including when no stable release exists yet.
+    published=$(gh api 'repos/{owner}/{repo}/releases?per_page=100' --paginate --jq '
+      .[] | select(.draft == false and .prerelease == false)
+      | .tag_name | select(test("^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))
+    ')
+    highest=$(printf '%s\n' "$NEW_VERSION" "$published" | LC_ALL=C sort -V | tail -n 1)
+    if [[ "$highest" == "$NEW_VERSION" ]]; then
+      release_flags=(--latest)
+    fi
   fi
   gh release create "$NEW_VERSION" "${assets[@]}" \
     --verify-tag "${release_flags[@]}" \

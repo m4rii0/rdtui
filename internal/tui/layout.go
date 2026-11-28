@@ -2,6 +2,10 @@ package tui
 
 import "strings"
 
+func compactViewport(width, height int) bool {
+	return (width > 0 && width < 40) || (height > 0 && height < 12)
+}
+
 func mainTableHeight(_, height int) int {
 	if height <= 0 {
 		height = 24

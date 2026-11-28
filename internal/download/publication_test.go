@@ -2,6 +2,7 @@ package download_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,10 +34,12 @@ func TestBackendPublishesOnlyAuthorizedBytes(t *testing.T) {
 		for _, tc := range []struct {
 			scenario string
 			replace  bool
+			remove   bool
 			want     string
 		}{
-			{"late destination", false, "original"},
-			{"confirmed replacement", true, "downloaded"},
+			{"late destination", false, false, "original"},
+			{"confirmed replacement", true, false, "downloaded"},
+			{"confirmed replacement after removal", true, true, "downloaded"},
 		} {
 			t.Run(name+"/"+tc.scenario, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -84,6 +87,10 @@ func TestBackendPublishesOnlyAuthorizedBytes(t *testing.T) {
 				}
 				if !tc.replace {
 					writeOriginal()
+				} else if tc.remove {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
 				}
 				close(release)
 				ticker := time.NewTicker(20 * time.Millisecond)
@@ -93,11 +100,11 @@ func TestBackendPublishesOnlyAuthorizedBytes(t *testing.T) {
 				if tc.replace {
 					for {
 						info, err := os.Stat(path)
-						if err != nil {
-							t.Fatal(err)
-						}
-						if info.Size() == int64(len(tc.want)) {
+						if err == nil && info.Size() == int64(len(tc.want)) {
 							break
+						}
+						if err != nil && !errors.Is(err, os.ErrNotExist) {
+							t.Fatal(err)
 						}
 						select {
 						case <-ctx.Done():
@@ -124,7 +131,7 @@ func TestBackendPublishesOnlyAuthorizedBytes(t *testing.T) {
 				if err != nil || string(data) != tc.want {
 					t.Fatalf("destination: %q, %v; want %q", data, err, tc.want)
 				}
-				if runtime.GOOS != "windows" {
+				if runtime.GOOS != "windows" && !tc.remove {
 					info, err := os.Stat(path)
 					if err != nil {
 						t.Fatal(err)

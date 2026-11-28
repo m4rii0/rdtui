@@ -43,7 +43,9 @@ func renderActivity(m Model, width int) string {
 		prefix = "a activity · "
 	}
 	text := "No active download"
-	if m.activityIsQueue() {
+	if m.admission.InFlight && !m.bulk.ownsAdmission() {
+		text = "Starting download"
+	} else if m.activityIsQueue() {
 		b := m.bulk
 		s := b.Snapshot
 		switch {
@@ -66,8 +68,6 @@ func renderActivity(m Model, width int) string {
 		default:
 			text = "Queue waiting"
 		}
-	} else if m.admission.InFlight {
-		text = "Starting download"
 	} else if d := m.download; d != nil {
 		text = activityDownloadStats(d.Status, d.Progress(), d.DownloadSpeed, d.TotalLength) + " · " + d.Filename
 		if m.observationFailed && !d.IsTerminal() {

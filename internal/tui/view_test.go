@@ -8,6 +8,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
@@ -408,10 +409,11 @@ func TestHelpOverlayKeepsUnavailableMainActionsVisible(t *testing.T) {
 }
 
 func TestDownloadFooterMentionsTorrentDeleteWhenAvailable(t *testing.T) {
-	m := Model{mode: modeDownload, width: 200, height: 30, downloadTorrentID: "torrent", download: &models.ManagedDownload{Status: models.ManagedDownloadStatusComplete}}
-	got := ansi.Strip(renderView(m))
-	if !strings.Contains(got, "x delete torrent") {
-		t.Fatalf("download view = %q, want delete torrent hint", got)
+	m := Model{mode: modeDownload, width: 200, height: 30, downloadTorrentID: "torrent",
+		downloadRef: app.DownloadRef{Generation: 1, GID: "complete"},
+		download:    &models.ManagedDownload{Status: models.ManagedDownloadStatusComplete}}
+	if got := renderView(m); !strings.Contains(got, footerKeyStyle.Render("x")+" "+footerDescStyle.Render("delete torrent")) {
+		t.Fatalf("download view = %q, want enabled delete torrent hint", got)
 	}
 }
 

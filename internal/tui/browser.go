@@ -74,8 +74,8 @@ func (b *fileBrowserState) readDirCmd() tea.Cmd {
 	return b.requestDirectory(b.CurrentDir)
 }
 
-func (b *fileBrowserState) showEditedDirectory() tea.Cmd {
-	if !b.requestMatches(b.CurrentDir) {
+func (b *fileBrowserState) showEditedDirectory(retryFailed bool) tea.Cmd {
+	if !b.requestMatches(b.CurrentDir) || (retryFailed && b.observation.err != nil) {
 		return b.readDirCmd()
 	}
 	if b.observation.request != nil {
@@ -450,14 +450,14 @@ func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
 				b.pathInput.SetValue(highlighted.Path + string(os.PathSeparator))
 				b.pathInput.CursorEnd()
 				b.editCursor = 0
-				return b.showEditedDirectory(), true, "", ""
+				return b.showEditedDirectory(true), true, "", ""
 			}
 			if strings.EqualFold(filepath.Ext(highlighted.Path), ".torrent") {
 				b.Selected[highlighted.Path] = struct{}{}
 				parentDir := filepath.Dir(highlighted.Path)
 				b.setDirectory(parentDir)
 				b.stopEditing()
-				return b.showEditedDirectory(), false, highlighted.Path, ""
+				return b.showEditedDirectory(true), false, highlighted.Path, ""
 			}
 		}
 	}
@@ -481,14 +481,14 @@ func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
 		b.pathInput.SetValue(abs + string(os.PathSeparator))
 		b.pathInput.CursorEnd()
 		b.editCursor = 0
-		return b.showEditedDirectory(), true, "", ""
+		return b.showEditedDirectory(true), true, "", ""
 	}
 	if strings.EqualFold(filepath.Ext(abs), ".torrent") {
 		b.Selected[abs] = struct{}{}
 		parentDir := filepath.Dir(abs)
 		b.setDirectory(parentDir)
 		b.stopEditing()
-		return b.showEditedDirectory(), false, abs, ""
+		return b.showEditedDirectory(true), false, abs, ""
 	}
 	return nil, false, "", "not a .torrent file or directory"
 }

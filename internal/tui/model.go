@@ -193,7 +193,8 @@ type selectFilesMsg struct {
 }
 
 type deleteMsg struct {
-	err error
+	downloadRef app.DownloadRef
+	err         error
 }
 
 type handoffMsg struct {
@@ -824,7 +825,7 @@ func (m Model) handleShortcutAction(action shortcutAction) (tea.Model, tea.Cmd) 
 		return m, cmd
 	case actionBrowserEditCancel:
 		m.browser.stopEditing()
-		cmd := m.browser.showEditedDirectory()
+		cmd := m.browser.showEditedDirectory(false)
 		return m, cmd
 	case actionPopupCancel:
 		return m.handlePopupCancel()
@@ -1102,12 +1103,14 @@ func (m Model) handlePopupCancel() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
-	switch m.mode {
-	case modeSelectFiles:
-		if _, exists := torrentIndexForID(m.torrents, m.selector.TorrentID); !exists {
-			m.errText = "Source torrent is no longer available"
+	if m.mode == modeSelectFiles || m.mode == modeChooseTarget {
+		m.validatePickerSource()
+		if m.missingPickerSource() {
 			return m, nil
 		}
+	}
+	switch m.mode {
+	case modeSelectFiles:
 		ids := m.selector.selectedIDs()
 		if len(ids) == 0 {
 			m.errText = "Select at least one file"
@@ -1117,10 +1120,6 @@ func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
 		return m, selectFilesCmd(m.runtime.Context(), m.runtime, m.torrentService, m.selector.TorrentID, ids)
 	case modeChooseTarget:
 		if len(m.targets.Items) == 0 {
-			return m, nil
-		}
-		if _, exists := torrentIndexForID(m.torrents, m.targets.TorrentID); !exists {
-			m.errText = "Source torrent is no longer available"
 			return m, nil
 		}
 		m.loading = true
@@ -1219,7 +1218,7 @@ func (m Model) handlePopupConfirm() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.loading = true
-		return m, deleteCmd(m.runtime.Context(), m.runtime, m.torrentService, m.deleteIDs[0])
+		return m, deleteCmd(m.runtime.Context(), m.runtime, m.torrentService, m.deleteIDs[0], m.deleteDownloadRef)
 	case modeOverwrite:
 		if m.pendingDownload == nil {
 			m.mode = m.returnMode
@@ -1358,11 +1357,25 @@ func (m Model) selectedTorrentID() string {
 	return vis[m.selectedIdx].ID
 }
 
+const pickerSourceUnavailable = "Source torrent is no longer available"
+
+func (m *Model) missingPickerSource() bool {
+	switch m.mode {
+	case modeSelectFiles:
+		return m.selector.TorrentID == ""
+	case modeChooseTarget:
+		return m.targets.TorrentID == ""
+	default:
+		return false
+	}
+}
+
 // A refresh can select a different row while a picker is open. Once its
 // source disappears, even a later list refresh must not revive that picker.
 func (m *Model) validatePickerSource() {
 	var id *string
-	switch m.mode {
+	picker := m.modeBelowQuit()
+	switch picker {
 	case modeSelectFiles:
 		id = &m.selector.TorrentID
 	case modeChooseTarget:
@@ -1370,12 +1383,17 @@ func (m *Model) validatePickerSource() {
 	default:
 		return
 	}
+	if *id == "" {
+		return
+	}
 	if _, exists := torrentIndexForID(m.torrents, *id); !exists {
 		*id = ""
-		if m.mode == modeChooseTarget {
+		if picker == modeChooseTarget {
+			if m.setup.InFlight {
+				m.loading = false
+			}
 			m.setup.invalidate()
 		}
-		m.errText = "Source torrent is no longer available"
 	}
 }
 

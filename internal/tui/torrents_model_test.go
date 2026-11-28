@@ -12,6 +12,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
@@ -639,6 +640,7 @@ func TestPickerDoesNotRetargetAfterListRefresh(t *testing.T) {
 		t.Run(string(action), func(t *testing.T) {
 			service := &bulkFileSelectionTestService{}
 			m := NewModel(Dependencies{Runtime: newTestRuntime(t), Torrents: service})
+			m.width, m.height = 39, 4
 			status := "downloaded"
 			if action == actionOpenSelectFiles {
 				status = "waiting_files_selection"
@@ -656,22 +658,42 @@ func TestPickerDoesNotRetargetAfterListRefresh(t *testing.T) {
 			if m.mode != modeSelectFiles && m.mode != modeChooseTarget {
 				t.Fatalf("expected picker, got %s", m.mode)
 			}
-			empty, _ := m.Update(torrentsMsg{})
-			m = empty.(Model)
-			if m.detail != nil {
-				t.Fatal("refresh did not remove detail")
-			}
-			m, cmd := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
-			if cmd != nil || m.errText == "" {
-				t.Fatal("missing source did not invalidate the picker")
-			}
-			b := models.Torrent{ID: "B", Status: status}
-			refreshed, _ := m.Update(torrentsMsg{torrents: []models.Torrent{b}})
-			m = refreshed.(Model)
-			replaced, _ := m.Update(detailMsg{request: requestID{m.detailRequest.Generation}, id: "B", info: models.TorrentInfo{Torrent: b}})
-			m, cmd = uxPress(replaced.(Model), tea.KeyPressMsg{Code: tea.KeyEnter})
-			if cmd != nil || m.errText == "" || len(service.selected) != 0 {
-				t.Fatal("old picker would send a request for the replacement torrent")
+			for _, beneathQuit := range []bool{false, true} {
+				picker := m
+				if beneathQuit {
+					picker.mode, picker.quitReturnMode = modeQuitConfirm, m.mode
+				}
+				empty, _ := picker.Update(torrentsMsg{})
+				picker = empty.(Model)
+				if picker.detail != nil {
+					t.Fatal("refresh did not remove detail")
+				}
+				// Neither a later list containing the same source nor a replacement
+				// detail result may revive a picker invalidated by the empty list.
+				b := models.Torrent{ID: "B", Status: status}
+				refreshed, _ := picker.Update(torrentsMsg{torrents: []models.Torrent{b}})
+				picker = refreshed.(Model)
+				replaced, _ := picker.Update(detailMsg{request: requestID{picker.detailRequest.Generation}, id: "B", info: models.TorrentInfo{Torrent: b}})
+				restored, _ := replaced.Update(torrentsMsg{torrents: []models.Torrent{b, info.Torrent}})
+				picker = restored.(Model)
+				if beneathQuit {
+					if picker.mode != modeQuitConfirm || !strings.Contains(ansi.Strip(renderView(picker)), "Quit") {
+						t.Fatal("missing source displaced quit confirmation")
+					}
+					picker, _ = uxRune(picker, 'n')
+				}
+				view := ansi.Strip(renderView(picker))
+				if !strings.Contains(view, "Source torrent is no longer available") || !strings.Contains(view, "esc dismiss") || strings.Contains(view, "confirm") {
+					t.Fatalf("invalid compact picker still looks actionable: %q", view)
+				}
+				picker, cmd := uxPress(picker, tea.KeyPressMsg{Code: tea.KeyEnter})
+				if cmd != nil || picker.mode != m.mode || len(service.selected) != 0 {
+					t.Fatal("invalid picker can still send a request")
+				}
+				picker, cmd = uxPress(picker, tea.KeyPressMsg{Code: tea.KeyEscape})
+				if cmd != nil || picker.mode != modeDetail {
+					t.Fatal("invalid picker cannot be dismissed")
+				}
 			}
 		})
 	}
@@ -1500,6 +1522,20 @@ func TestImportCommandPreservesPartialResultsAndInput(t *testing.T) {
 	m = updated.(Model)
 	if m.pendingFocusID != "new" || !strings.Contains(m.status, "Imported 2 torrent file(s), 1 failed") || !strings.Contains(m.errText, "bad.torrent") {
 		t.Fatalf("focus=%q status=%q err=%q", m.pendingFocusID, m.status, m.errText)
+	}
+}
+
+func TestImportShowsUnknownRemoteOutcomeWithoutCancellation(t *testing.T) {
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
+	m.mode = modeFileBrowser
+	updated, _ := m.Update(importMsg{result: app.BatchResult{Items: []app.ItemOutcome{
+		{Source: "timed-out.torrent", Kind: app.OutcomeFailed, Err: context.DeadlineExceeded, RemoteOutcomeUnknown: true},
+		{Source: "added.torrent", Kind: app.OutcomeSuccess, TorrentCreatedID: "added"},
+	}}})
+	m = updated.(Model)
+	if m.pendingFocusID != "added" || m.status != "Imported 1 torrent file(s), 1 failed" ||
+		!strings.Contains(m.errText, "timed-out.torrent") || !strings.Contains(m.errText, "Remote outcome unknown; not replayed") {
+		t.Fatalf("import result: focus=%q status=%q error=%q", m.pendingFocusID, m.status, m.errText)
 	}
 }
 

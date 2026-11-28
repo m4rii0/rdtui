@@ -387,11 +387,13 @@ func (c *DownloadCoordinator) runStatus(query *statusQuery) {
 	query.snapshot = *c.current
 	query.err = err
 	c.queryErr = err
-	if err == nil && !c.current.Download.IsTerminal() {
+	// Backend health and the already-confirmed transfer result are separate.
+	lost := errors.Is(err, download.ErrBackendLost)
+	if !c.current.Download.IsTerminal() && (err == nil || lost && observed.IsTerminal()) {
 		observed = mergeDownload(observed, c.current.Download)
 		observed.GID = query.ref.GID
 		query.snapshot.Download = observed
-	} else if errors.Is(err, download.ErrBackendLost) && !c.current.Download.IsTerminal() {
+	} else if lost && !c.current.Download.IsTerminal() {
 		query.snapshot.Download.Status = models.ManagedDownloadStatusError
 		query.snapshot.Download.ErrorMessage = err.Error()
 	}

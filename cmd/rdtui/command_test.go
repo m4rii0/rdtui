@@ -123,6 +123,7 @@ func TestCobraCommandInvalidArguments(t *testing.T) {
 }
 
 func TestRunReturnsUsageExitCode(t *testing.T) {
+	t.Setenv("RDTUI_DEBUG", "")
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"update", "--unknown"}, &stdout, &stderr)
 	if code != 2 {

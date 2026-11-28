@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"time"
 
 	"github.com/m4rii0/rdtui/internal/realdebrid"
 	"github.com/m4rii0/rdtui/pkg/models"
@@ -42,7 +43,11 @@ func (m *Manager) Bootstrap(ctx context.Context) (*models.AuthSession, error) {
 		m.session.Method = models.AuthMethodDevice
 	}
 	m.mu.Unlock()
-	return m.deviceSession(ctx, nil)
+	session, err := m.currentSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return new(displaySession(session)), nil
 }
 
 // Overlapping login attempts compete for the same generation. The first
@@ -90,14 +95,37 @@ func (m *Manager) StartDeviceFlow(ctx context.Context) (models.DeviceCode, error
 	return m.deps.OAuth.StartDeviceAuth(ctx, realdebrid.OpenSourceClientID)
 }
 
+// An exchanged device code is a contender, not an active session. Its
+// validated candidate remains available for a save retry with the same code.
+type deviceLogin struct {
+	creds     models.DeviceCredentials
+	user      models.User
+	validated bool
+	call      *deviceLoginCall
+}
+
+type deviceLoginCall struct {
+	done    chan struct{}
+	session models.AuthSession
+	err     error
+}
+
 func (m *Manager) CompleteDeviceFlow(ctx context.Context, code models.DeviceCode) (*models.AuthSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := m.deps.Root.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	generation := m.generation
-	retrySave := m.pending != nil && m.pendingDeviceCode == code.DeviceCode
-	m.mu.Unlock()
-	if retrySave {
-		return m.deviceSession(ctx, &generation)
+	if login := m.deviceLogins[code.DeviceCode]; login != nil {
+		call := m.startDeviceLoginLocked(generation, code.DeviceCode, login)
+		m.mu.Unlock()
+		return m.waitDeviceLogin(ctx, generation, call)
 	}
+	m.mu.Unlock()
+
 	id, secret, err := m.deps.OAuth.PollDeviceCredentials(ctx, realdebrid.OpenSourceClientID, code.DeviceCode)
 	if err != nil {
 		return nil, err
@@ -106,6 +134,10 @@ func (m *Manager) CompleteDeviceFlow(ctx context.Context, code models.DeviceCode
 	if err != nil {
 		return nil, err
 	}
+	if err := validateRotation(creds); err != nil {
+		return nil, err
+	}
+
 	m.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		m.mu.Unlock()
@@ -119,27 +151,119 @@ func (m *Manager) CompleteDeviceFlow(ctx context.Context, code models.DeviceCode
 		m.mu.Unlock()
 		return nil, errSessionReplaced
 	}
-	if err := m.validateRotation(creds); err != nil {
-		m.mu.Unlock()
-		return nil, err
+	login := m.deviceLogins[code.DeviceCode]
+	if login == nil {
+		login = &deviceLogin{creds: creds}
+		if m.deviceLogins == nil {
+			m.deviceLogins = make(map[string]*deviceLogin)
+		}
+		m.deviceLogins[code.DeviceCode] = login
 	}
-	// The generation's worker saves these credentials before validation. A
-	// failed write leaves the rotation pending for the same device code.
-	m.replaceLocked()
-	generation = m.generation
-	m.session.Method = models.AuthMethodDevice
-	m.pending = new(creds)
-	m.pendingDeviceCode = code.DeviceCode
+	// Register as part of accepting the exchange, before waiting on the
+	// caller. The root owns validation and the durable commit from here.
+	call := m.startDeviceLoginLocked(generation, code.DeviceCode, login)
 	m.mu.Unlock()
-	return m.deviceSession(ctx, &generation)
+	return m.waitDeviceLogin(ctx, generation, call)
 }
 
-func (m *Manager) deviceSession(ctx context.Context, generation *uint64) (*models.AuthSession, error) {
-	session, err := m.currentSession(ctx, generation)
+func (m *Manager) startDeviceLoginLocked(generation uint64, code string, login *deviceLogin) *deviceLoginCall {
+	if login.call != nil {
+		return login.call
+	}
+	call := &deviceLoginCall{done: make(chan struct{})}
+	err := m.deps.Spawn(m.deps.Root, func(root context.Context) {
+		work, cancel := context.WithTimeout(root, 30*time.Second)
+		defer cancel()
+		err := m.validateDeviceLogin(work, login)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		login.call = nil
+		switch {
+		case generation != m.generation:
+			call.err = errSessionReplaced
+		case deviceRejected(err):
+			delete(m.deviceLogins, code)
+			call.err = errors.Join(ErrNoValidCredentials, err)
+		case err != nil:
+			call.err = err
+		default:
+			call.session, call.err = m.commitDeviceLoginLocked(work, login)
+		}
+		close(call.done)
+	})
 	if err != nil {
+		call.err = err
+		close(call.done)
+	} else {
+		login.call = call
+	}
+	return call
+}
+
+func (m *Manager) validateDeviceLogin(ctx context.Context, login *deviceLogin) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.needsRefresh(login.creds, true) {
+		creds, err := m.rotateDevice(ctx, login.creds)
+		if err != nil {
+			return err
+		}
+		login.creds = creds
+		login.validated = false
+		if m.needsRefresh(creds, true) {
+			return errDeviceAccessExpired
+		}
+	}
+	if !login.validated {
+		user, err := m.deps.Validate(ctx, login.creds.AccessToken)
+		if err != nil {
+			return err
+		}
+		login.user, login.validated = user, true
+	}
+	return nil
+}
+
+func (m *Manager) commitDeviceLoginLocked(ctx context.Context, login *deviceLogin) (models.AuthSession, error) {
+	if err := ctx.Err(); err != nil {
+		return models.AuthSession{}, err
+	}
+	if m.needsRefresh(login.creds, true) {
+		return models.AuthSession{}, errDeviceAccessExpired
+	}
+	if err := m.deps.Credentials.SaveDeviceCredentials(login.creds); err != nil {
+		return models.AuthSession{}, &CredentialPersistenceError{Err: err}
+	}
+	m.replaceLocked()
+	m.creds = new(login.creds)
+	m.session = models.AuthSession{Method: models.AuthMethodDevice, Token: login.creds.AccessToken, User: login.user}
+	return displaySession(m.session), nil
+}
+
+func (m *Manager) waitDeviceLogin(ctx context.Context, generation uint64, call *deviceLoginCall) (*models.AuthSession, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-m.deps.Root.Done():
+		return nil, m.deps.Root.Err()
+	case <-call.done:
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return new(displaySession(session)), nil
+	if err := m.deps.Root.Err(); err != nil {
+		return nil, err
+	}
+	if call.err != nil {
+		return nil, call.err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.generation != generation+1 {
+		return nil, errSessionReplaced
+	}
+	return new(call.session), nil
 }
 
 func (m *Manager) ClearPrivateToken() error { return m.deps.Preferences.SavePrivateToken("") }

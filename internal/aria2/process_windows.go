@@ -3,6 +3,7 @@ package aria2
 import (
 	"fmt"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -69,6 +70,28 @@ func (p *execProcess) start(job windows.Handle) error {
 	return nil
 }
 
+// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION from winnt.h.
+type jobAccounting struct {
+	userTime, kernelTime, periodUserTime, periodKernelTime           int64
+	pageFaults, totalProcesses, activeProcesses, terminatedProcesses uint32
+}
+
+func (p *execProcess) waitForJob() error {
+	// A job handle only becomes signaled in particular termination cases.
+	// ActiveProcesses covers both natural child exit and TerminateJobObject.
+	for {
+		var accounting jobAccounting
+		if err := windows.QueryInformationJobObject(p.job, windows.JobObjectBasicAccountingInformation,
+			uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil); err != nil {
+			return fmt.Errorf("query aria2 job: %w", err)
+		}
+		if accounting.activeProcesses == 0 {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func (p *execProcess) Wait() error {
 	defer windows.CloseHandle(p.handle)
 	defer func() {
@@ -83,6 +106,9 @@ func (p *execProcess) Wait() error {
 	}
 	if status != windows.WAIT_OBJECT_0 {
 		return fmt.Errorf("wait for aria2 process: unexpected status %d", status)
+	}
+	if err := p.waitForJob(); err != nil {
+		return err
 	}
 	var code uint32
 	if err := windows.GetExitCodeProcess(p.handle, &code); err != nil {

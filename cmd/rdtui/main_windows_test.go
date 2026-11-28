@@ -24,8 +24,12 @@ func TestDesktopHelperPreservesParentDebugLog(t *testing.T) {
 	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	// An invalid action exercises the real child entry point without opening a desktop app.
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDesktopHelperPreservesParentDebugLog$")
+	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestDesktopHelperPreservesParentDebugLog$")
 	cmd.Env = append(os.Environ(), "LOCALAPPDATA="+cache, "RDTUI_DEBUG=1",
 		"RDTUI_TEST_HELPER_CHILD=1", "RDTUI_INTERNAL_DESKTOP_ACTION=invalid")
 	output, err := cmd.CombinedOutput()

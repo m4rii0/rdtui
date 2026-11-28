@@ -1,6 +1,9 @@
 package tui
 
 func overlayShortcutDefs(m Model) []shortcutDef {
+	if m.missingPickerSource() {
+		return []shortcutDef{shortcut(actionPopupCancel, shortcutGroupNavigation, 0, []string{"esc"}, "esc", "dismiss")}
+	}
 	switch m.mode {
 	case modeSort:
 		return []shortcutDef{

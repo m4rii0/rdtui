@@ -121,7 +121,7 @@ func TestReviewCompactAuthenticationControls(t *testing.T) {
 		if strings.Contains(view, "token-value") {
 			t.Fatal("compact view exposed private token")
 		}
-		for _, text := range []string{"submit", "cancel"} {
+		for _, text := range []string{strings.Repeat("*", len("token-value")), "submit", "cancel"} {
 			if !strings.Contains(view, text) {
 				t.Errorf("missing %q: %s", text, view)
 			}

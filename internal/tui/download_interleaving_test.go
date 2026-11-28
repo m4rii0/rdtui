@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -172,6 +173,28 @@ func TestAdmissionCompletesDuringReauthentication(t *testing.T) {
 	}
 }
 
+func TestAdmissionFailureDoesNotReplaceReauthenticationFeedback(t *testing.T) {
+	s := &downloadOnlyFake{startErr: errors.New("backend unavailable")}
+	m := NewModel(Dependencies{Downloads: s, Runtime: newTestRuntime(t), Torrents: &bulkFileSelectionTestService{}})
+	m.mode, m.width, m.height = modeDetail, 120, 30
+	starting, start := m.Update(resolvedDownloadMsg{torrentID: "A", prepared: app.PreparedDownload{Filename: "A"}})
+	login, _ := starting.Update(torrentsMsg{err: auth.ErrNoValidCredentials})
+	m = login.(Model)
+	m, _ = uxRune(m, 't')
+	m, _ = uxRune(m, 'x')
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	mode, status, feedback := m.mode, m.status, m.errText
+	held, cmd := m.Update(start())
+	m = held.(Model)
+	if cmd != nil || m.admission.InFlight || m.mode != mode || !m.loading || !m.auth.InFlight || m.status != status || m.errText != feedback || m.input.Value() != "x" {
+		t.Fatal("download failure interrupted replacement login")
+	}
+	updated, _ := m.Update(authMsg{session: &models.AuthSession{User: models.User{Username: "replacement"}}})
+	if view := renderView(updated.(Model)); !strings.Contains(view, "Download start failed: backend unavailable") {
+		t.Fatalf("download failure lost after login: %s", view)
+	}
+}
+
 func TestFileSelectionCancelPreservesIndependentOverwrite(t *testing.T) {
 	s := &downloadOnlyFake{ref: app.DownloadRef{Generation: 1, GID: "A"}}
 	p := app.PreparedDownload{URL: "fileA", Filename: "fileA", Path: "/dir/fileA", Exists: true}
@@ -224,5 +247,25 @@ func TestCopyCompletionPreservesQuitAnswer(t *testing.T) {
 				t.Fatal("canceling quit did not return to completed copy")
 			}
 		})
+	}
+}
+
+func TestAdmissionCannotReplaceCopyDialogSavedUnderQuit(t *testing.T) {
+	s := &downloadOnlyFake{ref: app.DownloadRef{Generation: 1, GID: "admitted"}}
+	m := NewModel(Dependencies{Downloads: s, Runtime: newTestRuntime(t), Batches: testBatches(&batchCopyTestService{})})
+	torrent := models.Torrent{ID: "A", Status: "downloaded", Links: []string{"good"}}
+	m.mode, m.torrents, m.detail = modeMain, []models.Torrent{torrent}, &models.TorrentInfo{Torrent: torrent}
+	starting, start := m.Update(resolvedDownloadMsg{torrentID: "A", prepared: app.PreparedDownload{Filename: "A"}})
+	m, copyLink := uxRune(starting.(Model), 'y')
+	m, _ = uxRune(m, 'q')
+	copied, _ := m.Update(copyLink())
+	updated, poll := copied.Update(start())
+	m = updated.(Model)
+	if m.mode != modeQuitConfirm || m.downloadRef != s.ref || poll == nil {
+		t.Fatal("admission displaced quit or stopped observing the download")
+	}
+	m, _ = uxRune(m, 'n')
+	if m.mode != modeShowURL || !strings.Contains(renderView(m), "Direct URL") || m.showURL != "url" {
+		t.Fatal("canceling quit lost the uncopied URL dialog")
 	}
 }

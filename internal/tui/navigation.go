@@ -114,12 +114,21 @@ func (m *Model) presentPendingOverwrite() {
 	}
 }
 
+func (m *Model) modeBelowQuit() mode {
+	if m.mode == modeQuitConfirm {
+		return m.quitReturnMode
+	}
+	return m.mode
+}
+
 func (m *Model) showDownloadScreen(screen mode) {
-	switch m.mode {
-	case modeQuitConfirm:
-		m.quitReturnMode = screen
+	switch m.modeBelowQuit() {
 	case modeMain, modeDetail, modeDownload, modeBulkDownload:
-		m.mode = screen
+		if m.mode == modeQuitConfirm {
+			m.quitReturnMode = screen
+		} else {
+			m.mode = screen
+		}
 	}
 }
 

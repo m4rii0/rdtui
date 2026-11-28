@@ -190,11 +190,11 @@ func (m *Manager) startTransfer(ctx context.Context, req models.ManagedDownloadR
 	}
 	t.adding = rpc != nil
 	t.reaped = m.waitDone
-	lost := m.lost
+	loss := m.backendLossLocked()
 	m.mu.Unlock()
 	if rpc == nil {
-		if lost {
-			return models.ManagedDownload{}, download.ErrBackendLost
+		if loss != nil {
+			return models.ManagedDownload{}, loss
 		}
 		return models.ManagedDownload{}, ErrNotRunning
 	}
@@ -361,18 +361,9 @@ func (m *Manager) DownloadStatus(ctx context.Context, gid string) (models.Manage
 		return models.ManagedDownload{}, download.ErrClosed
 	}
 	t := m.transfers[gid]
-	if t != nil {
-		select {
-		case <-t.finished:
-			m.mu.Unlock()
-			return *t.terminal, nil
-		default:
-		}
-	}
-	if m.lost {
-		err := fmt.Errorf("%w: %w: %v", download.ErrBackendLost, ErrProcessExited, m.lastExit)
+	if terminal, loss, ok := m.statusVerdictLocked(t); ok {
 		m.mu.Unlock()
-		return models.ManagedDownload{}, err
+		return terminal, loss
 	}
 	rpc := m.rpc
 	if rpc == nil {
@@ -401,14 +392,52 @@ func (m *Manager) DownloadStatus(ctx context.Context, gid string) (models.Manage
 		})
 	}
 	m.mu.Unlock()
+	var observed models.ManagedDownload
+	var err error
 	select {
 	case <-query.done:
-		return query.download, query.err
+		observed, err = query.download, query.err
+	case <-t.finished:
+	case <-t.reaped:
 	case <-ctx.Done():
 		return models.ManagedDownload{}, ctx.Err()
 	case <-m.ctx.Done():
 		return models.ManagedDownload{}, download.ErrClosed
 	}
+	// The cancellation watcher can confirm removal independently of this RPC.
+	// Recheck the terminal cache and backend health together, even if query.done
+	// won the select after Close interrupted an outstanding request.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if terminal, loss, ok := m.statusVerdictLocked(t); ok {
+		return terminal, loss
+	}
+	if m.closing {
+		return models.ManagedDownload{}, download.ErrClosed
+	}
+	return observed, err
+}
+
+func (m *Manager) statusVerdictLocked(t *transfer) (models.ManagedDownload, error, bool) {
+	loss := m.backendLossLocked()
+	if t != nil {
+		select {
+		case <-t.finished:
+			return *t.terminal, loss, true
+		default:
+		}
+	}
+	return models.ManagedDownload{}, loss, loss != nil
+}
+
+func (m *Manager) backendLossLocked() error {
+	if !m.lost {
+		return nil
+	}
+	if m.lastExit != nil {
+		return fmt.Errorf("%w: %w: %w", download.ErrBackendLost, ErrProcessExited, m.lastExit)
+	}
+	return fmt.Errorf("%w: %w", download.ErrBackendLost, ErrProcessExited)
 }
 
 func (m *Manager) Shutdown(ctx context.Context) error {
@@ -436,21 +465,17 @@ func (m *Manager) beginShutdownLocked() {
 	m.closing = true
 	m.cancel()
 	rpc, proc, waitDone := m.rpc, m.process, m.waitDone
-	m.wg.Go(func() {
-		// This process is exclusively owned by the application. A graceful RPC
-		// races transport interruption and can itself block, so stop the process
-		// directly rather than waiting out the unrelated startup timeout.
-		if proc != nil {
+	// The process is exclusively owned; transport interruption and process
+	// termination must each proceed even if the other side is blocked.
+	if proc != nil {
+		m.wg.Go(func() {
 			_ = proc.Kill()
-		}
-		// Closing the transport interrupts add/status/removal RPCs.
-		if rpc != nil {
-			_ = rpc.Close()
-		}
-		if waitDone != nil {
 			<-waitDone
-		}
-	})
+		})
+	}
+	if rpc != nil {
+		m.wg.Go(func() { _ = rpc.Close() })
+	}
 	go func() { m.wg.Wait(); close(m.done) }()
 }
 
@@ -472,9 +497,9 @@ func (m *Manager) ensureStarted(ctx context.Context) error {
 		m.mu.Unlock()
 		return err
 	}
-	if m.lost {
+	if loss := m.backendLossLocked(); loss != nil {
 		m.mu.Unlock()
-		return download.ErrBackendLost
+		return loss
 	}
 	if m.rpc != nil && m.process != nil {
 		m.mu.Unlock()
@@ -553,6 +578,8 @@ func (m *Manager) startOnce(ctx context.Context, binaryPath string) error {
 
 	readyCtx, cancel := context.WithTimeout(ctx, m.startupTimeout)
 	defer cancel()
+	stopStartup := context.AfterFunc(readyCtx, func() { _ = proc.Kill() })
+	defer stopStartup()
 	rpc, err := m.waitForReady(readyCtx, websocketURL(port), secret, waitDone)
 	if err != nil {
 		_ = proc.Kill()
@@ -561,12 +588,18 @@ func (m *Manager) startOnce(ctx context.Context, binaryPath string) error {
 	}
 
 	m.mu.Lock()
-	if m.closing || m.process != proc {
+	if !stopStartup() || readyCtx.Err() != nil || m.closing || m.process != proc {
+		err := readyCtx.Err()
+		if m.closing {
+			err = download.ErrClosed
+		} else if err == nil {
+			err = fmt.Errorf("wait for aria2 readiness: %w", ErrProcessExited)
+		}
 		m.mu.Unlock()
-		_ = rpc.Close()
 		_ = proc.Kill()
 		<-waitDone
-		return download.ErrClosed
+		_ = rpc.Close()
+		return err
 	}
 	m.rpc = rpc
 	m.mu.Unlock()
@@ -592,11 +625,11 @@ func (m *Manager) watchProcess(proc process, waitDone chan error) {
 		m.lastExit = err
 	}
 	m.mu.Unlock()
+	waitDone <- err
+	close(waitDone)
 	if rpc != nil {
 		_ = rpc.Close()
 	}
-	waitDone <- err
-	close(waitDone)
 }
 
 func (m *Manager) waitForReady(ctx context.Context, wsURL string, secret string, waitDone <-chan error) (rpcClient, error) {

@@ -115,9 +115,15 @@ func TestConcurrentPreferenceUpdatesPreserveBothChanges(t *testing.T) {
 		})
 	}()
 	<-store.entered
-	secondStarted := make(chan struct{})
+	// A goroutine-start signal alone doesn't prove that the second writer
+	// encountered the first. Probe admission while the first save is gated.
+	if repo.mu.TryLock() {
+		repo.mu.Unlock()
+		close(store.release)
+		<-firstDone
+		t.Fatal("another writer could enter while the first save was in flight")
+	}
 	go func() {
-		close(secondStarted)
 		secondDone <- repo.Update(func(prefs *Config) error {
 			if prefs.Aria2BinaryPath != "/changed/aria2c" {
 				return errors.New("second change did not see the first commit")
@@ -126,7 +132,6 @@ func TestConcurrentPreferenceUpdatesPreserveBothChanges(t *testing.T) {
 			return nil
 		})
 	}()
-	<-secondStarted
 	close(store.release)
 	firstErr, secondErr := <-firstDone, <-secondDone
 	if firstErr != nil || secondErr != nil {
@@ -269,12 +274,14 @@ func TestRepositoryRejectsUnreadablePreferences(t *testing.T) {
 }
 
 func TestResolveValidatesEffectiveEndpoints(t *testing.T) {
-	for _, endpoint := range []string{"/relative", "ftp://example.test", "http://", "https://user:secret@example.test", "https://example.test?q=x", "https://example.test/#fragment", "https://example.test/#"} {
+	for _, endpoint := range []string{"/relative", "ftp://example.test", "http://", "https://user:secret@example.test", "https://example.test?q=x", "https://example.test/#fragment", "https://example.test/#", "http://127.0.0.1:65536", "http://[::1]:0"} {
 		if _, err := Resolve(Config{}, Overrides{OAuthBaseURL: endpoint}, t.TempDir()); err == nil {
 			t.Errorf("accepted invalid OAuth base URL: %s", endpoint)
 		}
 	}
-	if _, err := Resolve(Config{APIBaseURL: "invalid"}, Overrides{APIBaseURL: "http://127.0.0.1:8080/rest"}, t.TempDir()); err != nil {
-		t.Fatalf("valid effective API endpoint: %v", err)
+	for _, endpoint := range []string{"http://127.0.0.1:8080/rest", "http://[::1]:65535/rest"} {
+		if _, err := Resolve(Config{APIBaseURL: "invalid"}, Overrides{APIBaseURL: endpoint}, t.TempDir()); err != nil {
+			t.Errorf("valid effective API endpoint %s: %v", endpoint, err)
+		}
 	}
 }

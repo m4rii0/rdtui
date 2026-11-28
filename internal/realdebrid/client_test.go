@@ -412,6 +412,7 @@ func TestAPIErrorPreservesStatusAndCode(t *testing.T) {
 		status, code                   int
 	}{
 		{"unauthorized", `{"error":"Bad token","error_code":8}`, "Bad token", "real-debrid error 401 (8): Bad token", 401, 8},
+		{"code only", `{"error_code":9}`, `{"error_code":9}`, `real-debrid error 403 (9): {"error_code":9}`, 403, 9},
 		{"rate limit", `{"error":"Too many requests","error_code":5}`, "Too many requests", "real-debrid error 429 (5): Too many requests", 429, 5},
 		{"plain text", " upstream failure\n", "upstream failure", "real-debrid error 502: upstream failure", 502, 0},
 	} {
@@ -542,6 +543,9 @@ func TestInvalidOAuthResponses(t *testing.T) {
 		{"/token", `{"refresh_token":"refresh","expires_in":3600}`},
 		{"/token", `{"access_token":"access","expires_in":3600}`},
 		{"/token", `{"access_token":"access\ninvalid","refresh_token":"refresh","expires_in":3600}`},
+		{"/token", `{"access_token":"abc,def","refresh_token":"refresh","expires_in":3600}`},
+		{"/token", `{"access_token":"abc=def","refresh_token":"refresh","expires_in":3600}`},
+		{"/token", `{"access_token":"===","refresh_token":"refresh","expires_in":3600}`},
 		{"/token", `{"access_token":"access","refresh_token":"refresh","expires_in":0}`},
 		{"/token", `{"access_token":"access","refresh_token":"refresh","expires_in":-1}`},
 		{"/token", `{"access_token":"access","refresh_token":"refresh","expires_in":3600,"token_type":"unknown"}`},
@@ -569,6 +573,21 @@ func TestInvalidOAuthResponses(t *testing.T) {
 				t.Fatalf("invalid success: %v", err)
 			}
 		})
+	}
+}
+
+func TestOAuthTokenAcceptsBearerAlphabetAndTrailingPadding(t *testing.T) {
+	const token = "A0z-._~+/=="
+	client := NewClient("", "", "", WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || r.URL.Path != "/oauth/v2/token" {
+			t.Errorf("unexpected token request: %s %s", r.Method, r.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+			`{"access_token":"` + token + `","refresh_token":"refresh","expires_in":3600,"token_type":"bearer"}`))}, nil
+	})}))
+	creds, err := client.ExchangeDeviceToken(t.Context(), "client", "secret", "code")
+	if err != nil || creds.AccessToken != token {
+		t.Fatalf("valid bearer response not accepted: %v", err)
 	}
 }
 

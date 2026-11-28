@@ -50,6 +50,11 @@ func TestActivityStrip(t *testing.T) {
 	if !strings.Contains(ansi.Strip(renderView(m)), "Queue finished") {
 		t.Fatal("terminal queue not shown")
 	}
+	_, _ = m.admission.begin(m.runtime.Context())
+	if view := ansi.Strip(renderView(m)); !strings.Contains(view, "Starting download") || strings.Contains(view, "Queue finished") {
+		t.Fatalf("finished queue hid standalone admission: %s", view)
+	}
+	m.admission.invalidate()
 	m.downloadRef.Generation = 2
 	m.download.Filename = "newer.mkv"
 	if !strings.Contains(ansi.Strip(renderView(m)), "newer.mkv") {

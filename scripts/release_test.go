@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"bytes"
+	"embed"
 	"errors"
 	"os"
 	"os/exec"
@@ -12,13 +13,16 @@ import (
 	"testing"
 
 	"github.com/m4rii0/rdtui/internal/update"
+	"go.yaml.in/yaml/v3"
 )
 
+//go:embed release-*.sh
+var releaseScripts embed.FS
+
 type releaseFixture struct {
-	t    *testing.T
-	dir  string
-	root string
-	env  []string
+	t   *testing.T
+	dir string
+	env []string
 }
 
 func newReleaseFixture(t *testing.T) *releaseFixture {
@@ -31,11 +35,10 @@ func newReleaseFixture(t *testing.T) *releaseFixture {
 			t.Skipf("release tests require %s: %v", tool, err)
 		}
 	}
-	root, err := filepath.Abs("..")
-	if err != nil {
+	f := &releaseFixture{t: t, dir: t.TempDir()}
+	if err := os.CopyFS(filepath.Join(f.dir, "scripts"), releaseScripts); err != nil {
 		t.Fatal(err)
 	}
-	f := &releaseFixture{t: t, dir: t.TempDir(), root: root}
 	f.git("init", "--quiet")
 	f.git("-c", "user.name=Release Test", "-c", "user.email=test@example.com",
 		"commit", "--quiet", "--allow-empty", "-m", "fixture")
@@ -129,7 +132,7 @@ func TestReleaseVersion(t *testing.T) {
 				f.git("tag", tag)
 			}
 			before := f.git("tag", "--list")
-			cmd := f.command("bash", filepath.Join(f.root, "scripts/release-version.sh"), tt.bump, tt.channel)
+			cmd := f.command("bash", "scripts/release-version.sh", tt.bump, tt.channel)
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
 			out, err := cmd.Output()
@@ -147,7 +150,7 @@ func TestReleaseVersionRejectsInvalidArguments(t *testing.T) {
 	for _, args := range [][]string{nil, {"patch"}, {"patch", "rc", "extra"}, {"invalid", "rc"}, {"minor", "beta"}, {"", "stable"}} {
 		t.Run(strings.Join(args, "/"), func(t *testing.T) {
 			f := newReleaseFixture(t)
-			cmd := f.command("bash", append([]string{filepath.Join(f.root, "scripts/release-version.sh")}, args...)...)
+			cmd := f.command("bash", append([]string{"scripts/release-version.sh"}, args...)...)
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
 			out, err := cmd.Output()
@@ -165,13 +168,97 @@ func TestReleaseWorkflowGatesPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remaining := string(data)
-	for _, step := range []string{"run: bash scripts/release-prepare.sh", "run: bash scripts/release-build.sh", "uses: actions/attest@", "run: bash scripts/release-publish.sh"} {
-		var ok bool
-		_, remaining, ok = strings.Cut(remaining, step)
-		if !ok {
-			t.Fatalf("missing or out-of-order release step: %s", step)
+	type policy struct {
+		If              string `yaml:"if"`
+		ContinueOnError string `yaml:"continue-on-error"`
+	}
+	type defaults struct {
+		Run struct {
+			Shell string `yaml:"shell"`
+		} `yaml:"run"`
+	}
+	type step struct {
+		policy `yaml:",inline"`
+		Run    string `yaml:"run"`
+		Uses   string `yaml:"uses"`
+		Shell  string `yaml:"shell"`
+	}
+	type job struct {
+		policy   `yaml:",inline"`
+		Defaults defaults  `yaml:"defaults"`
+		Needs    yaml.Node `yaml:"needs"`
+		Steps    []step    `yaml:"steps"`
+	}
+	var workflow struct {
+		Defaults defaults       `yaml:"defaults"`
+		Jobs     map[string]job `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatal(err)
+	}
+
+	requireSuccess := func(scope string, gate policy) {
+		t.Helper()
+		switch strings.TrimSpace(gate.If) {
+		case "", "success()", "${{ success() }}":
+		default:
+			t.Fatalf("%s must run only after success, got if: %q", scope, gate.If)
 		}
+		if gate.ContinueOnError != "" && !strings.EqualFold(gate.ContinueOnError, "false") {
+			t.Fatalf("%s must stop on failure, got continue-on-error: %q", scope, gate.ContinueOnError)
+		}
+	}
+	requireShell := func(scope, shell string) {
+		t.Helper()
+		switch shell {
+		case "", "bash", "sh":
+		default:
+			t.Fatalf("%s must use a shell that propagates exit status, got shell: %q", scope, shell)
+		}
+	}
+	requireJob := func(name string, required ...string) job {
+		t.Helper()
+		j, ok := workflow.Jobs[name]
+		if !ok {
+			t.Fatalf("missing %s job", name)
+		}
+		requireSuccess(name, j.policy)
+		requireShell(name, j.Defaults.Run.Shell)
+		next := 0
+		for _, s := range j.Steps {
+			// Match exact shell commands and action IDs, not labels or a
+			// substring that would also match a command ending in || true.
+			key := strings.TrimSpace(s.Run)
+			if action, version, ok := strings.Cut(s.Uses, "@"); ok && version != "" {
+				key = action
+			}
+			if !slices.Contains(required, key) {
+				continue
+			}
+			if next >= len(required) || required[next] != key {
+				t.Fatalf("%s has an out-of-order or duplicate step: %s", name, key)
+			}
+			requireSuccess(key, s.policy)
+			requireShell(key, s.Shell)
+			next++
+		}
+		if next < len(required) {
+			t.Fatalf("%s is missing required steps: %q", name, required[next:])
+		}
+		return j
+	}
+
+	requireShell("workflow", workflow.Defaults.Run.Shell)
+	requireJob("prepare", "bash scripts/release-prepare.sh")
+	release := requireJob("release", "bash scripts/release-build.sh", "actions/attest", "bash scripts/release-publish.sh")
+	var needs []string
+	if release.Needs.Kind == yaml.ScalarNode {
+		needs = []string{release.Needs.Value}
+	} else if err := release.Needs.Decode(&needs); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(needs, "prepare") {
+		t.Fatal("release job must depend on the prepare job")
 	}
 }
 
@@ -181,7 +268,7 @@ func TestReleasePrepareOutputsRC(t *testing.T) {
 	f.git("tag", "v1.3.0-rc.9")
 	f.env = []string{"BUMP=minor", "CHANNEL=rc", "GITHUB_OUTPUT=" + filepath.Join(f.dir, "output"),
 		"GITHUB_STEP_SUMMARY=" + filepath.Join(f.dir, "summary")}
-	out, err := f.command("bash", filepath.Join(f.root, "scripts/release-prepare.sh")).CombinedOutput()
+	out, err := f.command("bash", "scripts/release-prepare.sh").CombinedOutput()
 	if err != nil {
 		t.Fatalf("prepare: %v\n%s", err, out)
 	}
@@ -206,7 +293,7 @@ func (f *releaseFixture) setupBuild(version string) {
 		f.t.Skip("release build requires sha256sum")
 	}
 	for _, file := range []string{"Makefile", "internal/update/targets.txt"} {
-		data, err := os.ReadFile(filepath.Join(f.root, file))
+		data, err := os.ReadFile(filepath.Join("..", file))
 		if err != nil {
 			f.t.Fatal(err)
 		}
@@ -267,39 +354,73 @@ func (f *releaseFixture) verifiedAssets() []string {
 	return assets
 }
 
+func TestReleaseBuildTargetManifestLineEndings(t *testing.T) {
+	f := newReleaseFixture(t)
+	f.setupBuild("v1.3.0")
+	const targetManifest = "internal/update/targets.txt"
+	manifest := strings.ReplaceAll(f.read(targetManifest), "\r\n", "\n")
+	manifest = strings.ReplaceAll(strings.TrimSuffix(manifest, "\n"), "\n", "\r\n")
+	f.write(targetManifest, manifest, 0o644)
+	if out, err := f.command("bash", "scripts/release-build.sh").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	f.verifiedAssets()
+}
+
 func TestReleasePublication(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		channel  string
-		version  string
-		priorTag string
-		action   string
-		want     []string
+		name            string
+		channel         string
+		version         string
+		priorTag        string
+		newerStable     string
+		publishedStable string
+		action          string
+		want            []string
 	}{
-		{"rc", "rc", "v1.3.0-rc.10", "", "create", []string{"--prerelease", "--latest=false"}},
-		{"stable", "stable", "v1.3.0", "", "create", []string{"--latest"}},
-		{"retry existing release", "rc", "v1.3.0-rc.10", "both", "upload", nil},
-		{"retry fresh checkout", "stable", "v1.3.0", "remote", "create", []string{"--latest"}},
-		{"retry unpushed tag", "stable", "v1.3.0", "local", "create", []string{"--latest"}},
+		{"rc", "rc", "v1.3.0-rc.10", "", "", "", "create", []string{"--prerelease", "--latest=false"}},
+		{"stable", "stable", "v1.3.0", "", "", "v1.2.0", "create", []string{"--latest"}},
+		{"initial stable", "stable", "v1.3.0", "", "", "", "create", []string{"--latest"}},
+		{"retry existing release", "rc", "v1.3.0-rc.10", "both", "", "", "upload", nil},
+		{"retry fresh checkout", "stable", "v1.3.0", "remote", "", "", "create", []string{"--latest"}},
+		{"retry unpushed tag", "stable", "v1.3.0", "local", "", "", "create", []string{"--latest"}},
+		{"retry after newer stable published", "stable", "v1.9.0", "remote", "v1.10.0", "v1.10.0\nv1.8.0", "create", []string{"--latest=false"}},
+		{"retry after newer stable tag only", "stable", "v1.9.0", "remote", "v1.10.0", "v1.8.0", "create", []string{"--latest"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newReleaseFixture(t)
 			f.setupBuild(tt.version)
-			f.write("tools/gh", "#!/bin/sh\n"+
-				"if [ \"$2\" = view ]; then [ \"$3\" = \"$NEW_VERSION\" ] && [ \"$GH_ACTION\" = upload ]; exit $?; fi\n"+
-				"if [ \"$2\" = create ] && [ \"${FAIL_CREATE:-}\" = 1 ]; then exit 1; fi\n"+
-				"printf '%s\\0' \"$@\" > \"$FIXTURE/gh-args\"\n", 0o755)
-			f.env = append(f.env, "CHANNEL="+tt.channel, "GH_ACTION="+tt.action)
-			if out, err := f.command("bash", filepath.Join(f.root, "scripts/release-build.sh")).CombinedOutput(); err != nil {
+			f.write("tools/gh", `#!/bin/sh
+set -eu
+case "$1 $2" in
+  'api repos/{owner}/{repo}/releases'|'api repos/{owner}/{repo}/releases?'*)
+    [ "$CHANNEL" = stable ]
+    if [ -n "$PUBLISHED_STABLE" ]; then printf '%s\n' "$PUBLISHED_STABLE"; fi
+    ;;
+  'release view')
+    [ "$3" = "$NEW_VERSION" ] && [ "$GH_ACTION" = upload ]
+    ;;
+  'release create'|'release upload')
+    [ "$2" != create ] || [ "${FAIL_CREATE:-}" != 1 ]
+    printf '%s\0' "$@" > "$FIXTURE/gh-args"
+    ;;
+  *)
+    printf 'unexpected gh command: %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+`, 0o755)
+			f.env = append(f.env, "CHANNEL="+tt.channel, "GH_ACTION="+tt.action, "PUBLISHED_STABLE="+tt.publishedStable)
+			if out, err := f.command("bash", "scripts/release-build.sh").CombinedOutput(); err != nil {
 				t.Fatalf("build: %v\n%s", err, out)
 			}
-			publish := filepath.Join(f.root, "scripts/release-publish.sh")
+			const publish = "scripts/release-publish.sh"
 			ref := "refs/tags/" + tt.version
 			var originalTag string
 			switch tt.priorTag {
 			case "both", "remote":
 				first := f.command("bash", publish)
-				first.Env = append(first.Env, "GH_ACTION=create", "FAIL_CREATE=1")
+				first.Env = append(first.Env, "GH_ACTION=create", "FAIL_CREATE=1", "PUBLISHED_STABLE=")
 				if out, err := first.CombinedOutput(); err == nil {
 					t.Fatalf("expected first publication to fail after push: %s", out)
 				}
@@ -311,14 +432,21 @@ func TestReleasePublication(t *testing.T) {
 				f.git("-c", "user.name=Release Test", "-c", "user.email=test@example.com", "tag", "-a", tt.version, "-m", "previous attempt")
 				originalTag = f.git("rev-parse", ref)
 			}
+			wantTags := []string{tt.version}
+			if tt.newerStable != "" {
+				f.git("tag", tt.newerStable)
+				f.git("push", "origin", "refs/tags/"+tt.newerStable)
+				wantTags = append(wantTags, tt.newerStable)
+				slices.Sort(wantTags)
+			}
 			if out, err := f.command("bash", publish).CombinedOutput(); err != nil {
 				t.Fatalf("publish: %v\n%s", err, out)
 			}
 			if originalTag != "" && f.git("--git-dir", "remote.git", "rev-parse", ref) != originalTag {
 				t.Fatal("retry replaced the original tag object")
 			}
-			if got := f.git("--git-dir", "remote.git", "tag", "--list"); got != tt.version {
-				t.Fatalf("remote tags = %q, want %q", got, tt.version)
+			if got := f.git("--git-dir", "remote.git", "tag", "--list", "--sort=refname"); got != strings.Join(wantTags, "\n") {
+				t.Fatalf("remote tags = %q, want %q", got, wantTags)
 			}
 			got := strings.Split(strings.TrimSuffix(f.read("gh-args"), "\x00"), "\x00")
 			want := f.verifiedAssets()
@@ -368,7 +496,7 @@ func TestReleaseRejectsConflictingTag(t *testing.T) {
 			}
 			f.git("tag", version, local)
 			f.git("push", "origin", remote+":"+ref)
-			out, err := f.command("bash", filepath.Join(f.root, "scripts/release-publish.sh")).CombinedOutput()
+			out, err := f.command("bash", "scripts/release-publish.sh").CombinedOutput()
 			if err == nil || !strings.Contains(string(out), conflict+" tag "+version) {
 				t.Fatalf("expected %s tag conflict: %v\n%s", conflict, err, out)
 			}
@@ -391,7 +519,7 @@ func TestReleaseFailureDoesNotPushTag(t *testing.T) {
 			if stage == "checksums" {
 				f.write("tools/sha256sum", "#!/bin/sh\nexit 1\n", 0o755)
 			}
-			out, err := f.command("bash", filepath.Join(f.root, "scripts/release-build.sh")).CombinedOutput()
+			out, err := f.command("bash", "scripts/release-build.sh").CombinedOutput()
 			if err == nil {
 				t.Fatalf("expected failed workflow: %s", out)
 			}

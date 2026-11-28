@@ -158,11 +158,11 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		if canceled > 0 {
 			m.status += fmt.Sprintf(", %d canceled", canceled)
 			m.errText = strings.TrimSpace(m.errText + "\n" + fmt.Sprint(msg.result.Err))
-			for _, item := range msg.result.Items {
-				if item.RemoteOutcomeUnknown {
-					m.errText += "\nRemote outcome unknown; not replayed"
-					break
-				}
+		}
+		for _, item := range msg.result.Items {
+			if item.RemoteOutcomeUnknown {
+				m.errText = strings.TrimSpace(m.errText + "\nRemote outcome unknown; not replayed")
+				break
 			}
 		}
 		cmd := m.refresh()
@@ -216,7 +216,7 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.errText = msg.err.Error()
 			return *m, nil
 		}
-		if m.returnMode == modeDownload {
+		if msg.downloadRef != (app.DownloadRef{}) && msg.downloadRef == m.downloadRef {
 			m.downloadTorrentID = ""
 		}
 		m.mode = modeMain
@@ -323,9 +323,9 @@ func selectFilesCmd(ctx context.Context, runtime *app.Runtime, service TorrentSe
 	})
 }
 
-func deleteCmd(ctx context.Context, runtime *app.Runtime, service TorrentService, torrentID string) tea.Cmd {
+func deleteCmd(ctx context.Context, runtime *app.Runtime, service TorrentService, torrentID string, ref app.DownloadRef) tea.Cmd {
 	return operationCmd(ctx, runtime, func(ctx context.Context) tea.Msg {
-		return deleteMsg{err: service.DeleteTorrent(ctx, torrentID)}
+		return deleteMsg{downloadRef: ref, err: service.DeleteTorrent(ctx, torrentID)}
 	})
 }
 

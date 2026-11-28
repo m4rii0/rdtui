@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,7 +30,7 @@ func (s *rejectedPrivateToken) AuthenticateWithToken(_ context.Context, token st
 }
 
 func TestPrivateTokenEntryAndDiagnostics(t *testing.T) {
-	const typed, pasted = "雪魚", "PASTE-PRIVATE-5921"
+	const typed, pasted, clipboard = "雪魚", "PASTE-PRIVATE-5921", "CLIPBOARD-PRIVATE-7142"
 	if os.Getenv("RDTUI_PRIVATE_INPUT_TEST") == "" {
 		// Init owns a process-wide file. Run the interactive sequence in its
 		// own process so later tests cannot append to this test's log.
@@ -40,6 +41,16 @@ func TestPrivateTokenEntryAndDiagnostics(t *testing.T) {
 		t.Setenv("RDTUI_DEBUG", "1")
 		t.Setenv("RDTUI_PRIVATE_INPUT_TEST", "1")
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPrivateTokenEntryAndDiagnostics$")
+		if runtime.GOOS == "linux" {
+			// Atotto selects xclip during package init. Give the existing test
+			// child a controlled clipboard without touching the host clipboard.
+			t.Setenv("PATH", cache)
+			t.Setenv("WAYLAND_DISPLAY", "")
+			t.Setenv("RDTUI_TEST_CLIPBOARD", clipboard)
+			if err := os.WriteFile(filepath.Join(cache, "xclip"), []byte("#!/bin/sh\nprintf '%s' \"$RDTUI_TEST_CLIPBOARD\"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("token input failed: %v\n%s", err, output)
 		}
@@ -52,7 +63,7 @@ func TestPrivateTokenEntryAndDiagnostics(t *testing.T) {
 			t.Fatal(err)
 		}
 		log := string(data)
-		if !strings.Contains(log, string(modeTokenInput)) || strings.ContainsAny(log, typed) || strings.Contains(log, pasted) {
+		if !strings.Contains(log, string(modeTokenInput)) || strings.ContainsAny(log, typed) || strings.Contains(log, pasted) || strings.Contains(log, clipboard) {
 			t.Fatal("expected private input diagnostics without any token characters")
 		}
 		return
@@ -62,7 +73,6 @@ func TestPrivateTokenEntryAndDiagnostics(t *testing.T) {
 	m := NewModel(Dependencies{Auth: auth, Runtime: newTestRuntime(t)})
 	m.mode, m.width, m.height = modeAuthChoice, 120, 30
 	m, _ = uxRune(m, 't')
-	tokenEntry := m.auth.Generation
 	for _, r := range typed {
 		m, _ = uxRune(m, r)
 		if strings.ContainsAny(ansi.Strip(renderView(m)), typed) {
@@ -74,10 +84,30 @@ func TestPrivateTokenEntryAndDiagnostics(t *testing.T) {
 	if strings.Contains(ansi.Strip(renderView(m)), pasted) {
 		t.Fatal("pasted token was visible")
 	}
+	wantToken := typed + pasted
+	var delayedClipboard tea.Cmd
+	if runtime.GOOS == "linux" {
+		ctrlV := tea.KeyPressMsg{Code: 'v', Mod: tea.ModCtrl}
+		var read tea.Cmd
+		m, read = uxPress(m, ctrlV)
+		if read == nil {
+			t.Fatal("Ctrl+V did not request a clipboard read")
+		}
+		delivered, _ := m.Update(read())
+		m = delivered.(Model)
+		wantToken += clipboard
+		if m.input.Value() != wantToken || strings.Contains(ansi.Strip(renderView(m)), clipboard) {
+			t.Fatal("Ctrl+V did not insert the masked clipboard content")
+		}
+		m, delayedClipboard = uxPress(m, ctrlV)
+		if delayedClipboard == nil {
+			t.Fatal("second Ctrl+V did not request a clipboard read")
+		}
+	}
 	m, submit := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	rejected, _ := m.Update(submit())
 	m = rejected.(Model)
-	if auth.submitted != typed+pasted || m.mode != modeTokenInput || m.errText == "" || strings.Contains(ansi.Strip(renderView(m)), pasted) {
+	if auth.submitted != wantToken || m.mode != modeTokenInput || m.errText == "" || strings.Contains(ansi.Strip(renderView(m)), pasted) {
 		t.Fatal("submission was corrupted or failed to keep input private")
 	}
 	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
@@ -86,9 +116,11 @@ func TestPrivateTokenEntryAndDiagnostics(t *testing.T) {
 	}
 	loggedIn, _ := m.Update(authMsg{session: &models.AuthSession{User: models.User{Username: "test"}}})
 	url, _ := loggedIn.(Model).handleShortcutAction(actionOpenURLInput)
-	url, _ = url.Update(tokenInputResult{tokenEntry, tea.PasteMsg{Content: pasted}})
-	if url.(Model).input.Value() != "" {
-		t.Fatal("late private clipboard read was delivered to URL input")
+	if delayedClipboard != nil {
+		url, _ = url.Update(delayedClipboard())
+		if url.(Model).input.Value() != "" {
+			t.Fatal("late private clipboard read was delivered to URL input")
+		}
 	}
 	url, _ = url.Update(tea.PasteMsg{Content: "https://example.test/visible"})
 	if !strings.Contains(ansi.Strip(renderView(url.(Model))), "https://example.test/visible") {

@@ -39,7 +39,9 @@ build:
 build-all:
 	@mkdir -p "$(BIN_DIR)"
 	@printf '%s\n' 'Building for all platforms...'
-	@set -e; while read -r os arch suffix; do \
+	@set -e; cr=$$(printf '\r'); \
+	while read -r os arch suffix || [ -n "$$os" ]; do \
+		suffix=$${suffix%"$$cr"}; \
 		GOOS="$$os" GOARCH="$$arch" $(GO) build $(LDFLAGS) \
 			-o "$(BIN_DIR)/$(APP_NAME)-$$suffix" $(CMD_DIR); \
 	done < internal/update/targets.txt

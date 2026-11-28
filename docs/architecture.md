@@ -124,6 +124,8 @@ retain the last snapshot and retry, without freeing admission. `ErrBackendLost`
 can establish terminal failure. TUI results carry feature generation and download
 reference; queue observations also check queue ID and item identity. Old and
 duplicate terminal messages cannot advance the next item.
+Backend loss does not undo a completed publication. The queue keeps a known
+terminal outcome and stops before preparing another item.
 
 `BulkQueue` reserves a `QueueLease` for the **entire queue**, including URL
 resolution, overwrite prompts, and gaps. An unrelated active download rejects
@@ -210,6 +212,10 @@ successful commit wins. A late completion cannot persist its credentials over
 that session or return a snapshot of another login.
 Interactive replacement changes generation and serializes durable commit with
 replacement; an old refresh cannot overwrite a new session or credentials.
+An interactive device candidate must validate before it can win this commit.
+Its validation and initial save are runtime-owned once the exchange is accepted;
+canceling the caller only stops its wait. Failed candidates leave the active
+session unchanged.
 
 Freshly issued device credentials must be saved **before** they become usable for
 API requests. On save failure, `CredentialPersistenceError` retains the cause and
@@ -251,6 +257,8 @@ from an external URL is an anonymous GET; upload looks up the current token
 again. Local and external torrent metadata are limited to 16 MiB. OAuth success
 responses are validated before replacing credentials; error diagnostics are
 bounded. Private-token input is masked and key contents are not logged.
+A newly opened debug log replaces the previous file rather than writing new
+entries through an inode that a reader of the old log may still have open.
 
 ## Configuration provenance and atomic replacement
 
@@ -292,6 +300,7 @@ download awaits overwrite confirmation. A file or target picker retains its
 source torrent, and source deletion is associated with the admitted transfer
 reference. After reauthentication the TUI resumes observing active work without
 replaying a start or confirming a pending decision.
+The delete reply may clear only the transfer association captured at confirmation.
 
 List columns adapt at 40/60/80 usable cells after marking/scrollbar space. The
 two-cell selection space is reserved in both normal and batch modes, so toggling

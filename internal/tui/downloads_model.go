@@ -31,6 +31,7 @@ type downloadsModel struct {
 	queuePoll         asyncRequest
 	downloadPoll      asyncRequest
 	admission         asyncRequest
+	admissionErr      error
 	downloadRef       app.DownloadRef
 	deleteDownloadRef app.DownloadRef
 	queueGeneration   uint64
@@ -112,8 +113,15 @@ func (d *downloadsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := m.pollDownload()
 		return *m, cmd
 	case managedDownloadMsg:
-		m.loading = false
+		if !d.observationPaused {
+			m.loading = false
+		}
 		if msg.err != nil {
+			if d.observationPaused {
+				// Authentication owns feedback until the replacement session is ready.
+				d.admissionErr = msg.err
+				return *m, nil
+			}
 			if errors.Is(msg.err, app.ErrQueueActive) && d.bulk != nil {
 				m.showDownloadScreen(modeBulkDownload)
 				return *m, nil

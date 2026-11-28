@@ -41,15 +41,22 @@ func openLog(dir string) (*os.File, error) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(filepath.Join(dir, "debug.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// Replace, rather than truncate, the old inode: chmod cannot revoke a
+	// descriptor opened while the legacy log was publicly readable.
+	file, err := os.CreateTemp(dir, ".debug-*")
 	if err != nil {
 		return nil, err
 	}
-	if err := file.Chmod(0o600); err != nil {
-		_ = file.Close()
+	staged := file.Name()
+	defer func() { _ = os.Remove(staged) }()
+	if err := file.Close(); err != nil {
 		return nil, err
 	}
-	return file, nil
+	path := filepath.Join(dir, "debug.log")
+	if err := os.Rename(staged, path); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
 }
 
 func Log(format string, args ...any) {

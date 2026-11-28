@@ -17,12 +17,16 @@ type downloadOnlyFake struct {
 	overwrite bool
 	ref       app.DownloadRef
 	current   app.DownloadSnapshot
+	startErr  error
 }
 
 var _ DownloadService = (*downloadOnlyFake)(nil)
 
 func (f *downloadOnlyFake) StartPrepared(_ context.Context, p app.PreparedDownload, overwrite bool) (app.DownloadStart, error) {
 	f.prepared, f.overwrite = p, overwrite
+	if f.startErr != nil {
+		return app.DownloadStart{}, f.startErr
+	}
 	if f.current.Ref == f.ref && !f.current.Download.IsTerminal() {
 		return app.DownloadStart{Snapshot: f.current, Reused: true}, nil
 	}
@@ -82,6 +86,37 @@ func TestReopenedTransferDeletesItsAdmittedSource(t *testing.T) {
 	cmd()
 	if torrents.deleted != "A" {
 		t.Fatalf("deleted torrent %q, want A", torrents.deleted)
+	}
+}
+
+func TestEarlierDeleteReplyRetainsNewTransferSource(t *testing.T) {
+	first := app.DownloadRef{Generation: 1, GID: "old"}
+	second := app.DownloadRef{Generation: 2, GID: "new"}
+	downloads := &downloadOnlyFake{ref: second}
+	torrents := &deleteRecorder{}
+	m := NewModel(Dependencies{Downloads: downloads, Torrents: torrents, Runtime: newTestRuntime(t)})
+	m.mode = modeMain
+	m.showTransfer(first, models.ManagedDownload{GID: first.GID, Status: models.ManagedDownloadStatusComplete})
+	m.downloadTorrentID = "A"
+	starting, start := m.Update(resolvedDownloadMsg{torrentID: "B", prepared: app.PreparedDownload{Filename: "new"}})
+	m, _ = uxRune(starting.(Model), 'a')
+	m, _ = uxRune(m, 'x')
+	m, deleteA := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if deleteA == nil {
+		t.Fatal("missing delete command for A during B's admission")
+	}
+	reply := deleteA()
+	started, poll := m.Update(start())
+	completed, _ := started.Update(poll())
+	updated, _ := completed.Update(reply)
+	m = updated.(Model)
+	if torrents.deleted != "A" || m.downloadRef != second || m.downloadTorrentID != "B" {
+		t.Fatalf("A's delete reply changed B: deleted=%q ref=%+v source=%q", torrents.deleted, m.downloadRef, m.downloadTorrentID)
+	}
+	m, _ = uxRune(m, 'a')
+	m, _ = uxRune(m, 'x')
+	if m.mode != modeDelete || len(m.deleteIDs) != 1 || m.deleteIDs[0] != "B" {
+		t.Fatal("B no longer offers deletion of its own source")
 	}
 }
 

@@ -250,50 +250,49 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 		return outcome, errors.Is(err, download.ErrBackendLost) || errors.Is(err, download.ErrClosed) || errors.Is(err, ErrTransferStopUnconfirmed)
 	}
 	current := started.Snapshot
-	for {
+	var statusErr error
+	for polled := false; ; polled = true {
 		q.mu.Lock()
 		s.snapshot.Items[index].Status = QueueItemActive
 		s.snapshot.Download = new(current)
 		q.mu.Unlock()
-		if ctx.Err() != nil {
+		lost := errors.Is(statusErr, download.ErrBackendLost)
+		if ctx.Err() != nil && !lost {
 			return q.cancelTransfer(s, lease, current.Ref, item, ctx.Err()), true
 		}
-		if current.Download.IsTerminal() {
+		if current.Download.IsTerminal() || lost {
 			outcome := queueOutcome(item, OutcomeSuccess, nil)
 			outcome.URL = p.URL
-			if !current.Download.IsComplete() {
-				outcome.Kind = OutcomeFailed
-				outcome.Err = errors.New(current.Download.ErrorMessage)
-				if current.Download.Status == models.ManagedDownloadStatusRemoved {
-					outcome.Kind, outcome.Err = OutcomeCanceled, context.Canceled
+			switch {
+			case current.Download.IsComplete():
+				// A published file remains a success even if aria2 then exited.
+			case current.Download.Status == models.ManagedDownloadStatusRemoved:
+				outcome.Kind, outcome.Err = OutcomeCanceled, context.Canceled
+			default:
+				outcome.Kind, outcome.Err = OutcomeFailed, statusErr
+				if message := current.Download.ErrorMessage; !lost {
+					outcome.Err = errors.New(message)
+				} else if message != "" && message != statusErr.Error() {
+					outcome.Err = errors.Join(errors.New(message), statusErr)
 				}
 			}
-			return outcome, false
-		}
-		observed, statusErr := q.deps.Downloads.Status(ctx, current.Ref)
-		if observed.Ref == current.Ref {
-			current = observed
-			q.mu.Lock()
-			s.snapshot.Download = new(current)
-			q.mu.Unlock()
-		}
-		if errors.Is(statusErr, download.ErrBackendLost) {
-			return queueOutcome(item, OutcomeFailed, statusErr), true
-		}
-		if ctx.Err() != nil {
-			return q.cancelTransfer(s, lease, current.Ref, item, ctx.Err()), true
-		}
-		if current.Download.IsTerminal() {
-			continue
+			return outcome, lost
 		}
 		if errors.Is(statusErr, download.ErrClosed) || errors.Is(statusErr, download.ErrUncertainStart) || errors.Is(statusErr, ErrTransferStopUnconfirmed) || errors.Is(statusErr, ErrStaleDownload) {
 			outcome := q.cancelTransfer(s, lease, current.Ref, item, statusErr)
 			outcome.Kind = OutcomeFailed
 			return outcome, true
 		}
-		if err := q.deps.Wait(ctx, time.Second); err != nil {
-			return q.cancelTransfer(s, lease, current.Ref, item, err), true
+		if polled {
+			if err := q.deps.Wait(ctx, time.Second); err != nil {
+				return q.cancelTransfer(s, lease, current.Ref, item, err), true
+			}
 		}
+		observed, err := q.deps.Downloads.Status(ctx, current.Ref)
+		if observed.Ref == current.Ref {
+			current = observed
+		}
+		statusErr = err
 	}
 }
 

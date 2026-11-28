@@ -74,7 +74,8 @@ func TestInteractiveSaveRecoveryRetainsDeviceRetry(t *testing.T) {
 			if m.mode != modeDeviceAuth || m.deviceCode == nil || *m.deviceCode != code || !strings.Contains(m.errText, "not been saved") {
 				t.Fatalf("lost save recovery: mode=%s code=%+v error=%q", m.mode, m.deviceCode, m.errText)
 			}
-			if token, err := manager.Token(t.Context()); token != "" || !errors.Is(err, os.ErrPermission) || validations != 0 {
+			// The candidate was validated before the failed save but is not active.
+			if token, err := manager.Token(t.Context()); token != "" || !errors.Is(err, auth.ErrNoValidCredentials) || validations != 1 {
 				t.Fatalf("pending credentials usable: token=%q err=%v validations=%d", token, err, validations)
 			}
 			// Even repeated retries with the disk still broken are save-only.

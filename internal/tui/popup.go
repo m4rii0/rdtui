@@ -15,7 +15,7 @@ func renderOverlayOnBackground(bg, popup string, termW, termH int) string {
 	if termH <= 0 {
 		termH = 24
 	}
-	if termW < 40 || termH < 12 {
+	if compactViewport(termW, termH) {
 		return popup
 	}
 
@@ -94,6 +94,17 @@ func isPopupMode(m mode) bool {
 }
 
 func renderPopupContent(m Model) string {
+	if m.missingPickerSource() {
+		message := pickerSourceUnavailable
+		if compactViewport(m.width, m.height) {
+			if m.width > 0 && m.width < len(message) {
+				message = "Source unavailable"
+			}
+			return errorStyle.Render(message) + "\n" + popupShortcutFooter(m)
+		}
+		width, _ := popupSize(m.width, m.height)
+		return popupBox(errorStyle.Render(message), popupShortcutFooter(m), width-4, false)
+	}
 	switch m.mode {
 	case modeSort, modeQuitConfirm:
 		return renderNavigationPopup(m)

@@ -454,7 +454,22 @@ func validSeconds(n int) bool {
 }
 
 func validBearer(token string) bool {
-	return token != "" && !strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r >= 0x7f })
+	// RFC 6750 b64token: one or more alphabet characters followed by
+	// optional padding. The credential is not necessarily base64 data.
+	text := strings.TrimRight(token, "=")
+	if text == "" {
+		return false
+	}
+	for i := range len(text) {
+		b := text[i]
+		switch {
+		case 'A' <= b && b <= 'Z', 'a' <= b && b <= 'z', '0' <= b && b <= '9':
+		case b == '-' || b == '.' || b == '_' || b == '~' || b == '+' || b == '/':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func decodeOAuthJSON(r io.Reader, target any) error {
@@ -575,7 +590,7 @@ func readProviderError(resp *http.Response) (*APIError, *ErrorResponse) {
 		if apiErr.Error != "" {
 			return &APIError{StatusCode: resp.StatusCode, Message: apiErr.Error, Code: apiErr.ErrorCode}, apiErr
 		}
-		return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}, apiErr
+		return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body)), Code: apiErr.ErrorCode}, apiErr
 	}
 	return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}, nil
 }
