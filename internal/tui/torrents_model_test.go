@@ -1092,8 +1092,15 @@ func TestBulkFileChoiceRejectsEmptyAndBuildsConfirmation(t *testing.T) {
 
 func TestFileSelectionKeysUseProviderIDs(t *testing.T) {
 	m := NewModel(Dependencies{Runtime: newTestRuntime(t)})
-	m.mode = modeSelectFiles
-	m.selector = newSelectFilesState(models.TorrentInfo{Files: []models.TorrentFile{{ID: 42}, {ID: 7}}})
+	info := models.TorrentInfo{
+		Torrent: models.Torrent{ID: "A", Status: "waiting_files_selection"},
+		Files:   []models.TorrentFile{{ID: 42}, {ID: 7}},
+	}
+	m.mode, m.detail, m.torrents = modeDetail, &info, []models.Torrent{info.Torrent}
+	m, _ = uxRune(m, 's')
+	if m.mode != modeSelectFiles {
+		t.Fatalf("s opened %s, want file picker", m.mode)
+	}
 	m, _ = uxPress(m, tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
 	if len(m.selector.Selected) != 2 || !m.selector.Selected[42] || !m.selector.Selected[7] {
 		t.Fatalf("select all marked %v", m.selector.Selected)
