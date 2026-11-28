@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,11 +17,11 @@ import (
 // These spies cover the presentation boundary: navigation must not cancel work,
 // observations must not start work, and decisions must retain the prompt identity.
 type queueServiceSpy struct {
-	startCalls, cancelCalls, snapshotCalls int
-	plan                                   app.BulkPlan
-	decision                               app.QueueDecision
-	snapshot                               app.QueueSnapshot
-	err                                    error
+	startCalls, cancelCalls, snapshotCalls, decisionCalls int
+	plan                                                  app.BulkPlan
+	decision                                              app.QueueDecision
+	snapshot                                              app.QueueSnapshot
+	err                                                   error
 }
 
 func (s *queueServiceSpy) Start(_ context.Context, plan app.BulkPlan) (app.QueueID, error) {
@@ -30,9 +31,10 @@ func (s *queueServiceSpy) Start(_ context.Context, plan app.BulkPlan) (app.Queue
 }
 func (s *queueServiceSpy) Snapshot(id app.QueueID) (app.QueueSnapshot, error) {
 	s.snapshotCalls++
-	return s.snapshot, s.err
+	return copyQueueObservation(s.snapshot), s.err
 }
 func (s *queueServiceSpy) Decide(_ context.Context, d app.QueueDecision) error {
+	s.decisionCalls++
 	s.decision = d
 	return s.err
 }
@@ -45,18 +47,50 @@ func observedQueue(t *testing.T) (Model, *queueServiceSpy) {
 	m.mode = modeBulkDownload
 	m.bulk = newBulkDownloadState([]models.Torrent{{ID: "a", Filename: "complete"}, {ID: "b", Filename: "partial"}})
 	m.bulk.QueueID = 7
-	m.bulk.Snapshot = app.QueueSnapshot{ID: 7, CurrentIndex: 0, Items: []app.QueueItemSnapshot{
+	s.snapshot = app.QueueSnapshot{ID: 7, CurrentIndex: 0, Items: []app.QueueItemSnapshot{
 		{Item: app.QueueItem{TorrentID: "a", TorrentName: "complete"}, Status: app.QueueItemActive},
 		{Item: app.QueueItem{TorrentID: "b", TorrentName: "partial"}, Status: app.QueueItemPending},
 	}}
-	s.snapshot = m.bulk.Snapshot
 	m, _ = updateQueue(m, s.snapshot)
 	return m, s
 }
 
 func updateQueue(m Model, snapshot app.QueueSnapshot) (Model, tea.Cmd) {
-	updated, cmd := m.Update(bulkSnapshotMsg{queueID: snapshot.ID, request: requestID{m.queuePoll.Generation}, snapshot: snapshot})
+	updated, cmd := m.Update(bulkSnapshotMsg{queueID: snapshot.ID, request: requestID{m.queuePoll.Generation}, snapshot: copyQueueObservation(snapshot)})
 	return updated.(Model), cmd
+}
+
+func copyQueueObservation(s app.QueueSnapshot) app.QueueSnapshot {
+	s.Items = slices.Clone(s.Items)
+	for i, item := range s.Items {
+		if item.Outcome != nil {
+			s.Items[i].Outcome = new(*item.Outcome)
+		}
+	}
+	if s.Download != nil {
+		s.Download = new(*s.Download)
+	}
+	return s
+}
+
+func TestQueueObservationChangesScreenOnlyOnDelivery(t *testing.T) {
+	m, s := observedQueue(t)
+	m.mode, m.width, m.height = modeMain, 100, 24
+	poll := m.pollBulkQueue()
+	updated, _ := m.Update(poll())
+	m = updated.(Model)
+	before := renderView(m)
+	s.snapshot.Items[0].Item.TorrentName = "next observation"
+	poll = m.pollBulkQueue()
+	next := poll()
+	if renderView(m) != before {
+		t.Fatal("changing the service snapshot changed the previous screen")
+	}
+	updated, _ = m.Update(next)
+	m = updated.(Model)
+	if got := renderView(m); !strings.Contains(got, "next observation") {
+		t.Fatalf("delivered snapshot missing from screen: %s", got)
+	}
 }
 
 func TestBulkEscapeKeepsQueueRunning(t *testing.T) {
@@ -80,7 +114,7 @@ func TestBulkOverwriteDecisionUsesItemIdentity(t *testing.T) {
 	for _, overwrite := range []bool{false, true} {
 		t.Run(map[bool]string{false: "skip", true: "overwrite"}[overwrite], func(t *testing.T) {
 			m, s := observedQueue(t)
-			m.mode, m.returnMode = modeFileBrowser, modeMain
+			m.mode, m.returnMode = modeDetail, modeMain
 			s.snapshot.AwaitingOverwrite = true
 			s.snapshot.ExistingPath = "/downloads/a.mkv"
 			s.snapshot.ExistingBytes, s.snapshot.RemoteBytes = 10, 20
@@ -94,7 +128,7 @@ func TestBulkOverwriteDecisionUsesItemIdentity(t *testing.T) {
 			}
 			updated, cmd := m.Update(tea.KeyPressMsg{Code: key})
 			m = updated.(Model)
-			if cmd == nil || m.mode != modeFileBrowser || m.returnMode != modeMain || m.pendingDownload != nil {
+			if cmd == nil || m.mode != modeDetail || m.returnMode != modeMain || m.pendingDownload != nil {
 				t.Fatal("decision lost navigation")
 			}
 			m.Update(cmd())
@@ -219,7 +253,7 @@ func TestBulkOverwritePromptTracksCurrentItem(t *testing.T) {
 	s.snapshot.AwaitingOverwrite = false
 	s.snapshot.Items[1].Status = app.QueueItemActive
 	m, _ = updateQueue(m, s.snapshot)
-	if m.pendingDownload != nil || m.mode != modeFileBrowser {
+	if m.pendingDownload != nil || m.mode != modeMain {
 		t.Fatal("obsolete overwrite prompt blocked navigation")
 	}
 }

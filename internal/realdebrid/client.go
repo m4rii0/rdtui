@@ -2,11 +2,13 @@ package realdebrid
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -25,23 +27,29 @@ const (
 	DefaultOAuthBaseURL = "https://api.real-debrid.com/oauth/v2"
 	OpenSourceClientID  = "X245A4XAIBGVM"
 	deviceGrantType     = "http://oauth.net/grant_type/device/1.0"
+	maxTorrentBytes     = 16 << 20
+	maxErrorBytes       = 8 << 10
+	maxOAuthBytes       = 64 << 10
 )
 
 var ErrAuthorizationPending = errors.New("authorization pending")
+var ErrInvalidOAuthResponse = errors.New("invalid Real-Debrid OAuth response")
 
 type Client struct {
 	baseURL          string
 	oauthBaseURL     string
 	token            string
 	httpClient       *http.Client
+	sourceClient     *http.Client
 	now              func() time.Time
 	tokenSource      TokenSource
 	authErrorHandler func(token string, err *APIError) error
 }
 
 type ErrorResponse struct {
-	Error     string `json:"error"`
-	ErrorCode int    `json:"error_code,omitzero"`
+	Error       string `json:"error"`
+	ErrorCode   int    `json:"error_code,omitzero"`
+	Description string `json:"error_description,omitempty"`
 }
 
 // APIError describes an unsuccessful API response, including its HTTP status.
@@ -77,11 +85,28 @@ func NewClient(token, baseURL, oauthBaseURL string, opts ...ClientOption) *Clien
 	for _, opt := range opts {
 		opt(client)
 	}
+	// Provider requests stop at the first response. Following even a same-host
+	// redirect can replay a mutation or attribute another endpoint's 401 to
+	// this token. Source GETs may follow redirects without a bearer or cookie jar.
+	injected := client.httpClient
+	client.httpClient = &http.Client{
+		Timeout: injected.Timeout, Transport: injected.Transport, Jar: injected.Jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	client.sourceClient = &http.Client{
+		Timeout: injected.Timeout, Transport: injected.Transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 || req.URL.User != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+				return http.ErrUseLastResponse
+			}
+			req.Header.Del("Referer")
+			if injected.CheckRedirect != nil {
+				return injected.CheckRedirect(req, via)
+			}
+			return nil
+		},
+	}
 	return client
-}
-
-func (c *Client) SetToken(token string) {
-	c.token = token
 }
 
 func (c *Client) User(ctx context.Context) (models.User, error) {
@@ -203,6 +228,9 @@ func (c *Client) AddMagnet(ctx context.Context, magnet string) (models.AddTorren
 
 func (c *Client) AddTorrentFile(ctx context.Context, filename string, data []byte) (models.AddTorrentResult, error) {
 	var out models.AddTorrentResult
+	if len(data) > maxTorrentBytes {
+		return out, fmt.Errorf("torrent exceeds %d bytes", maxTorrentBytes)
+	}
 	req, err := c.newRequest(ctx, http.MethodPut, c.baseURL+"/torrents/addTorrent", bytes.NewReader(data), true)
 	if err != nil {
 		return out, err
@@ -229,7 +257,12 @@ func (c *Client) AddTorrentPath(ctx context.Context, path string) (models.AddTor
 			return models.AddTorrentResult{}, err
 		}
 	}
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
+	if err != nil {
+		return models.AddTorrentResult{}, fmt.Errorf("open torrent %s: %w", path, err)
+	}
+	defer func() { _ = file.Close() }()
+	data, err := readTorrent(file)
 	if err != nil {
 		return models.AddTorrentResult{}, fmt.Errorf("read torrent %s: %w", path, err)
 	}
@@ -246,19 +279,30 @@ func (c *Client) AddTorrentURL(ctx context.Context, torrentURL string) (models.A
 	if err != nil {
 		return models.AddTorrentResult{}, err
 	}
-	resp, err := c.httpClient.Do(req)
+	if req.URL.User != nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return models.AddTorrentResult{}, errors.New("torrent source requires an anonymous HTTP(S) URL")
+	}
+	resp, err := c.sourceClient.Do(req)
 	if err != nil {
 		return models.AddTorrentResult{}, fmt.Errorf("fetch torrent url: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return models.AddTorrentResult{}, &APIError{StatusCode: resp.StatusCode, Message: "failed to fetch torrent url"}
+		return models.AddTorrentResult{}, fmt.Errorf("fetch torrent url: source returned HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := readTorrent(resp.Body)
 	if err != nil {
 		return models.AddTorrentResult{}, fmt.Errorf("read torrent url: %w", err)
 	}
 	return c.AddTorrentFile(ctx, torrentURL, data)
+}
+
+func readTorrent(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxTorrentBytes+1))
+	if len(data) > maxTorrentBytes {
+		return nil, fmt.Errorf("torrent exceeds %d bytes", maxTorrentBytes)
+	}
+	return data, err
 }
 
 func (c *Client) SelectFiles(ctx context.Context, torrentID string, fileIDs []int) error {
@@ -308,6 +352,12 @@ func (c *Client) StartDeviceAuth(ctx context.Context, clientID string) (models.D
 	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, "", &out, false); err != nil {
 		return models.DeviceCode{}, err
 	}
+	// The device grant may omit interval; RFC 8628 §3.2 defaults it to five seconds.
+	out.Interval = cmp.Or(out.Interval, 5)
+	if strings.TrimSpace(out.DeviceCode) == "" || strings.TrimSpace(out.UserCode) == "" ||
+		strings.TrimSpace(out.VerificationURL) == "" || !validSeconds(out.ExpiresIn) || !validSeconds(out.Interval) {
+		return models.DeviceCode{}, fmt.Errorf("%w: incomplete device authorization", ErrInvalidOAuthResponse)
+	}
 	out.RequestedAt = c.now()
 	return out, nil
 }
@@ -320,24 +370,42 @@ func (c *Client) PollDeviceCredentials(ctx context.Context, clientID, deviceCode
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		var apiErr ErrorResponse
-		if json.Unmarshal(body, &apiErr) == nil {
-			if strings.Contains(strings.ToLower(apiErr.Error), "pending") || strings.Contains(strings.ToLower(apiErr.Error), "denied") || resp.StatusCode == http.StatusNotFound {
-				return "", "", ErrAuthorizationPending
-			}
-			return "", "", &APIError{StatusCode: resp.StatusCode, Message: apiErr.Error, Code: apiErr.ErrorCode}
+		apiErr, detail := readProviderError(resp)
+		if deviceAuthorizationPending(resp.StatusCode, detail) {
+			return "", "", ErrAuthorizationPending
 		}
-		return "", "", &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}
+		return "", "", apiErr
 	}
 	var raw struct {
 		ClientID     string `json:"client_id"`
 		ClientSecret string `json:"client_secret"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := decodeOAuthJSON(resp.Body, &raw); err != nil {
 		return "", "", err
 	}
+	if strings.TrimSpace(raw.ClientID) == "" || strings.TrimSpace(raw.ClientSecret) == "" {
+		return "", "", fmt.Errorf("%w: missing user-bound client credentials", ErrInvalidOAuthResponse)
+	}
 	return raw.ClientID, raw.ClientSecret, nil
+}
+
+// Real-Debrid's "Workflow for opensource apps" documents an error while
+// waiting, but does not specify its body. Keep the legacy bare denied and
+// not-found replies for this polling endpoint; an explicit refusal, expiry,
+// rate limit, or non-JSON response does not ask the caller to keep polling.
+func deviceAuthorizationPending(status int, detail *ErrorResponse) bool {
+	if detail == nil || (status != http.StatusBadRequest && status != http.StatusForbidden && status != http.StatusNotFound) {
+		return false
+	}
+	switch strings.ToLower(detail.Error) {
+	case "authorization_pending", "authorization pending", "pending":
+		return true
+	case "access_denied", "access denied", "permission_denied", "permission denied":
+		return detail.ErrorCode == 0 && detail.Description == ""
+	case "user_denied", "authorization_declined", "expired_token", "invalid_grant", "slow_down":
+		return false
+	}
+	return status == http.StatusNotFound
 }
 
 func (c *Client) ExchangeDeviceToken(ctx context.Context, clientID, clientSecret, code string) (models.DeviceCredentials, error) {
@@ -363,6 +431,12 @@ func (c *Client) tokenRequest(ctx context.Context, clientID, clientSecret, code 
 	if err := c.doJSON(ctx, http.MethodPost, c.oauthBaseURL+"/token", strings.NewReader(values.Encode()), "application/x-www-form-urlencoded", &raw, false); err != nil {
 		return models.DeviceCredentials{}, err
 	}
+	// Some compatible responses omit token_type. A supplied type must be one
+	// we can actually send, and a rotation must remain refreshable.
+	if !validBearer(raw.AccessToken) || strings.TrimSpace(raw.RefreshToken) == "" ||
+		!validSeconds(raw.ExpiresIn) || (raw.TokenType != "" && !strings.EqualFold(raw.TokenType, "Bearer")) {
+		return models.DeviceCredentials{}, fmt.Errorf("%w: invalid token fields", ErrInvalidOAuthResponse)
+	}
 	now := c.now()
 	return models.DeviceCredentials{
 		ClientID:     clientID,
@@ -375,12 +449,37 @@ func (c *Client) tokenRequest(ctx context.Context, clientID, clientSecret, code 
 	}, nil
 }
 
+func validSeconds(n int) bool {
+	return n > 0 && int64(n) <= math.MaxInt64/int64(time.Second)
+}
+
+func validBearer(token string) bool {
+	return token != "" && !strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r >= 0x7f })
+}
+
+func decodeOAuthJSON(r io.Reader, target any) error {
+	body, err := io.ReadAll(io.LimitReader(r, maxOAuthBytes+1))
+	if err != nil {
+		return fmt.Errorf("read OAuth response: %w", err)
+	}
+	if len(body) > maxOAuthBytes {
+		return fmt.Errorf("%w: exceeds %d bytes", ErrInvalidOAuthResponse, maxOAuthBytes)
+	}
+	if err := json.Unmarshal(body, target); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidOAuthResponse, err)
+	}
+	return nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, endpoint string, body io.Reader, contentType string, target any, authenticated bool) error {
 	resp, err := c.do(ctx, method, endpoint, body, contentType, authenticated)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if !authenticated && resp.StatusCode == http.StatusOK {
+		return decodeOAuthJSON(resp.Body, target)
+	}
 	return c.decodeResponse(resp, target, http.StatusOK)
 }
 
@@ -459,14 +558,31 @@ func (c *Client) expectStatus(resp *http.Response, okStatuses ...int) error {
 }
 
 func readAPIError(resp *http.Response) *APIError {
-	body, _ := io.ReadAll(resp.Body)
-	var apiErr ErrorResponse
-	if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
-		return &APIError{StatusCode: resp.StatusCode, Message: apiErr.Error, Code: apiErr.ErrorCode}
-	}
-	return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}
+	apiErr, _ := readProviderError(resp)
+	return apiErr
 }
 
+func readProviderError(resp *http.Response) (*APIError, *ErrorResponse) {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes+1))
+	if err != nil {
+		return &APIError{StatusCode: resp.StatusCode, Message: "failed to read error body"}, nil
+	}
+	if len(body) > maxErrorBytes {
+		return &APIError{StatusCode: resp.StatusCode, Message: "error body exceeds limit"}, nil
+	}
+	var apiErr *ErrorResponse
+	if json.Unmarshal(body, &apiErr) == nil && apiErr != nil {
+		if apiErr.Error != "" {
+			return &APIError{StatusCode: resp.StatusCode, Message: apiErr.Error, Code: apiErr.ErrorCode}, apiErr
+		}
+		return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}, apiErr
+	}
+	return &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}, nil
+}
+
+// Torrent dates historically display the first 19 characters as local wall
+// time, ignoring fractions, offsets (including Z), and even malformed suffixes.
+// An invalid date prefix produces the zero time.
 func parseTime(value string) time.Time {
 	if value == "" {
 		return time.Time{}

@@ -196,7 +196,7 @@ func renderSelectFilesPopup(m Model) string {
 
 	var lines []string
 	visibleH := max(1, popupW/3-6)
-	start, end := fileListWindow(total, m.selector.Cursor, visibleH)
+	start, end := listWindow(total, m.selector.Cursor, visibleH)
 	for idx := start; idx < end; idx++ {
 		file := files[idx]
 		cursor := "  "
@@ -360,19 +360,4 @@ func constrainedInputView(m Model, width int) string {
 	m.input.SetCursor(m.input.Position())
 	view := ansi.Strip(strings.ReplaceAll(m.input.View(), "\n", " "))
 	return truncateLine(view, width)
-}
-
-func fileListWindow(total, selected, visible int) (int, int) {
-	if visible <= 0 || total <= visible {
-		return 0, total
-	}
-	start := selected - visible/2
-	if start < 0 {
-		start = 0
-	}
-	maxStart := total - visible
-	if start > maxStart {
-		start = maxStart
-	}
-	return start, start + visible
 }

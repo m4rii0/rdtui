@@ -3,7 +3,9 @@ package config
 import (
 	"cmp"
 	"fmt"
+	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/m4rii0/rdtui/internal/realdebrid"
@@ -39,14 +41,29 @@ func Resolve(prefs Config, overrides Overrides, home string) (EffectiveConfig, e
 	if models.DownloadBackend(prefs.DownloadBackend) == models.DownloadBackendAria2 {
 		backend = models.DownloadBackendAria2
 	}
-	return EffectiveConfig{
+	cfg := EffectiveConfig{
 		PrivateToken:       cmp.Or(overrides.PrivateToken, prefs.PrivateToken),
 		DefaultDownloadDir: dir,
 		DownloadBackend:    backend,
 		Aria2BinaryPath:    prefs.Aria2BinaryPath,
 		APIBaseURL:         cmp.Or(overrides.APIBaseURL, prefs.APIBaseURL, realdebrid.DefaultAPIBaseURL),
 		OAuthBaseURL:       cmp.Or(overrides.OAuthBaseURL, prefs.OAuthBaseURL, realdebrid.DefaultOAuthBaseURL),
-	}, nil
+	}
+	if err := validateEndpoint("api_base_url", cfg.APIBaseURL); err != nil {
+		return EffectiveConfig{}, err
+	}
+	if err := validateEndpoint("oauth_base_url", cfg.OAuthBaseURL); err != nil {
+		return EffectiveConfig{}, err
+	}
+	return cfg, nil
+}
+
+func validateEndpoint(setting, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("%s must be an absolute HTTP(S) base URL without credentials, query or fragment", setting)
+	}
+	return nil
 }
 
 type PreferenceStore interface {

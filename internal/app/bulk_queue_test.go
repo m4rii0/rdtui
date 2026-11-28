@@ -166,7 +166,9 @@ func TestQueueAdvancesWithoutUI(t *testing.T) {
 	cancel() // Admission cancellation must not own the admitted queue.
 	plan.Items[0].TorrentID = "mutated"
 	for i := range 2 {
-		r.admit(t, i)
+		if call := r.admit(t, i); call.req.Replace {
+			t.Fatal("granted overwrite without a decision", call.req)
+		}
 		query := receive(t, r.b.statuses)
 		query.reply <- backendResult{download: models.ManagedDownload{Status: models.ManagedDownloadStatusComplete}}
 	}
@@ -226,7 +228,9 @@ func TestQueueLeasePreventsInterleavedStarts(t *testing.T) {
 	if err := r.q.Decide(t.Context(), QueueDecision{QueueID: id, ItemIndex: 0, Overwrite: true}); err != nil {
 		t.Fatal(err)
 	}
-	r.admit(t, 0)
+	if call := r.admit(t, 0); !call.req.Replace {
+		t.Fatal("lost overwrite decision", call.req)
+	}
 	query := receive(t, r.b.statuses)
 	active, err := r.c.Start(t.Context(), "foreign", "")
 	if err != nil || !active.Reused || active.Snapshot.Ref.GID != "gid0" {
@@ -389,6 +393,35 @@ func TestQueueUncertainStartCancelsRemaining(t *testing.T) {
 	}
 	if r.b.startCalls.Load() != 1 {
 		t.Fatal("retried uncertain admission")
+	}
+}
+
+func TestQueueBackendLossAbandonsUnstartedItems(t *testing.T) {
+	for _, phase := range []string{"admission", "status"} {
+		t.Run(phase, func(t *testing.T) {
+			r := newQueueRig(t, false)
+			id := r.start(t, 3)
+			receive(t, r.prepared)
+			cause := fmt.Errorf("process exited: %w", download.ErrBackendLost)
+			if phase == "admission" {
+				receive(t, r.b.starts).reply <- backendResult{err: cause}
+			} else {
+				r.admit(t, 0)
+				receive(t, r.b.statuses).reply <- backendResult{err: cause}
+			}
+			s := finishQueue(t, r, id)
+			if first := s.Items[0].Outcome; first.Kind != OutcomeFailed || !errors.Is(first.Err, cause) {
+				t.Fatal(first)
+			}
+			for _, item := range s.Items[1:] {
+				if item.Outcome.Kind != OutcomeCanceled || item.Outcome.RemoteOutcomeUnknown {
+					t.Fatal(item)
+				}
+			}
+			if len(r.prepared) != 0 || r.b.startCalls.Load() != 1 || s.AwaitingOverwrite {
+				t.Fatal("queue continued after permanent backend loss")
+			}
+		})
 	}
 }
 

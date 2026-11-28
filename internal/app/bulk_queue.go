@@ -214,6 +214,7 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 	if err != nil {
 		return queueOutcome(item, OutcomeFailed, err), false
 	}
+	var overwrite bool
 	if p.Exists {
 		q.mu.Lock()
 		s.snapshot.Items[index].Status = QueueItemAwaitingOverwrite
@@ -221,7 +222,6 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 		s.snapshot.ExistingPath = p.Path
 		s.snapshot.ExistingBytes, s.snapshot.RemoteBytes = p.ExistingBytes, p.RemoteBytes
 		q.mu.Unlock()
-		var overwrite bool
 		select {
 		case overwrite = <-s.decision:
 		case <-ctx.Done():
@@ -236,7 +236,7 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 			return queueOutcome(item, OutcomeSkipped, nil), false
 		}
 	}
-	started, err := q.deps.Downloads.StartQueued(ctx, lease, p.URL, p.Filename)
+	started, err := q.deps.Downloads.startDownload(ctx, lease, p, overwrite)
 	if errors.Is(err, download.ErrUncertainStart) {
 		outcome := queueOutcome(item, OutcomeFailed, err)
 		outcome.RemoteOutcomeUnknown = true
@@ -247,8 +247,7 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 	}
 	if err != nil {
 		outcome := queueOutcome(item, OutcomeFailed, err)
-		outcome.RemoteOutcomeUnknown = errors.Is(err, download.ErrUncertainStart)
-		return outcome, outcome.RemoteOutcomeUnknown || errors.Is(err, download.ErrClosed) || errors.Is(err, ErrTransferStopUnconfirmed)
+		return outcome, errors.Is(err, download.ErrBackendLost) || errors.Is(err, download.ErrClosed) || errors.Is(err, ErrTransferStopUnconfirmed)
 	}
 	current := started.Snapshot
 	for {
@@ -277,6 +276,9 @@ func (q *BulkQueue) runItem(ctx context.Context, s *queueState, lease QueueLease
 			q.mu.Lock()
 			s.snapshot.Download = new(current)
 			q.mu.Unlock()
+		}
+		if errors.Is(statusErr, download.ErrBackendLost) {
+			return queueOutcome(item, OutcomeFailed, statusErr), true
 		}
 		if ctx.Err() != nil {
 			return q.cancelTransfer(s, lease, current.Ref, item, ctx.Err()), true

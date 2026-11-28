@@ -1,9 +1,16 @@
 package update
 
 import (
+	_ "embed"
 	"fmt"
 	"runtime"
+	"strings"
 )
+
+// GOOS, GOARCH, and binary filename suffix, also read by make build-all.
+//
+//go:embed targets.txt
+var releaseTargets string
 
 type Platform struct {
 	OS   string
@@ -26,22 +33,13 @@ func (p Platform) normalize() Platform {
 
 func (p Platform) AssetName() (string, error) {
 	p = p.normalize()
-	switch p {
-	case Platform{OS: "darwin", Arch: "amd64"}:
-		return "rdtui-darwin-amd64", nil
-	case Platform{OS: "darwin", Arch: "arm64"}:
-		return "rdtui-darwin-arm64", nil
-	case Platform{OS: "linux", Arch: "amd64"}:
-		return "rdtui-linux-amd64", nil
-	case Platform{OS: "linux", Arch: "arm64"}:
-		return "rdtui-linux-arm64", nil
-	case Platform{OS: "windows", Arch: "amd64"}:
-		return "rdtui-windows-amd64.exe", nil
-	case Platform{OS: "windows", Arch: "arm64"}:
-		return "rdtui-windows-arm64.exe", nil
-	default:
-		return "", fmt.Errorf("self-update is unsupported for %s/%s", p.OS, p.Arch)
+	for line := range strings.Lines(releaseTargets) {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == p.OS && fields[1] == p.Arch {
+			return "rdtui-" + fields[2], nil
+		}
 	}
+	return "", fmt.Errorf("self-update is unsupported for %s/%s", p.OS, p.Arch)
 }
 
 func SelectAsset(release Release, platform Platform) (Asset, string, error) {

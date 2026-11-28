@@ -34,8 +34,6 @@ type authModel struct {
 	retryBootstrap bool
 }
 
-// The root owns navigation/overlays; the feature owns authentication state and
-// interprets its typed results before requesting a navigation transition.
 func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 	switch msg := msg.(type) {
 	case bootstrapMsg:
@@ -43,11 +41,7 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 		a.retryBootstrap = false
 		m.loading = false
 		if msg.err == nil {
-			a.session = msg.session
-			m.mode = modeMain
-			m.status = "Authenticated as " + msg.session.User.Username
-			m.errText = ""
-			return m.refresh()
+			return m.sessionAvailable(msg.session)
 		}
 		m.mode = modeAuthChoice
 		m.status = "Choose an authentication method"
@@ -64,16 +58,14 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 		a.auth.invalidate()
 		m.loading = false
 		if msg.err != nil {
-			m.errText = msg.err.Error()
+			// Error bodies can echo all or part of the submitted credential.
+			m.errText = "Private token authentication failed"
+			if _, ok := errors.AsType[*auth.CredentialPersistenceError](msg.err); ok {
+				m.errText = "Could not save the private token"
+			}
 			return nil
 		}
-		a.session = msg.session
-		m.mode = modeMain
-		m.input.Blur()
-		m.input.Reset()
-		m.status = "Authenticated as " + msg.session.User.Username
-		m.errText = ""
-		return m.refresh()
+		return m.sessionAvailable(msg.session)
 	case deviceStartMsg:
 		m.loading = false
 		if msg.err != nil {
@@ -89,12 +81,7 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 	case devicePollMsg:
 		if msg.err == nil {
 			a.auth.invalidate()
-			a.session = msg.session
-			m.mode = modeMain
-			a.deviceCode = nil
-			m.status = "Authenticated as " + msg.session.User.Username
-			m.errText = ""
-			return m.refresh()
+			return m.sessionAvailable(msg.session)
 		}
 		if _, ok := errors.AsType[*auth.CredentialPersistenceError](msg.err); ok {
 			// Retain the flow identity: r/enter retries the manager's pending
@@ -119,6 +106,16 @@ func (a *authModel) update(m *Model, msg tea.Msg) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+func (m *Model) sessionAvailable(session *models.AuthSession) tea.Cmd {
+	m.session, m.deviceCode = session, nil
+	m.observationPaused = false
+	m.mode = modeMain
+	m.resetInput()
+	m.status = "Authenticated as " + session.User.Username
+	m.errText = ""
+	return tea.Batch(m.refresh(), m.pollBulkQueue(), m.pollDownload())
 }
 
 func (m *Model) pollDevice() tea.Cmd {

@@ -11,6 +11,8 @@ HTTP client, clock, cancelable wait, file inspection, and backend
 factory to `app.NewApplication`. `applicationDependencies` exposes only the
 feature contracts to the TUI. `NewApplication` binds the default system desktop
 adapter to its runtime root; an explicitly injected desktop remains supported.
+Each interactive session owns one `Runtime`, in demo and production. The
+synchronous update commands use the signal context directly.
 
 ```text
 cmd/rdtui
@@ -56,7 +58,7 @@ There are two cancellation levels:
    No new user-facing cancel shortcut is provided.
 
 The entry point uses `signal.NotifyContext` for interrupt and SIGTERM. Quit stops
-runtime admission; `cleanupRuntime` supplies a fresh background-derived **2-second
+runtime admission; `closeSession` supplies a fresh background-derived **2-second
 deadline**, shared by application/backend closure and runtime draining.
 `Application.Close` stops its runtime before closing downloads and waiting for
 workers. Errors are joined and reported, including an expired cleanup deadline.
@@ -64,12 +66,11 @@ Repeated closes wait on the same eventual completion; a timed-out caller does no
 reopen admission or abandon cleanup. Do not use the canceled root context as the
 cleanup context.
 
-The `Desktop` consumer interface remains context-free. Its production
-`download.SystemDesktop` adapter uses the application root and a **5-second cap
-per call**, shared across clipboard fallback candidates. Root cancellation stops
-the helper immediately; otherwise the cap keeps a stalled clipboard/open/reveal
-operation finite even when its caller cannot propagate cancellation through the
-port. `exec.CommandContext.Run` kills and waits for the owned helper PID, not a
+The `download.SystemDesktop` adapter uses the application root and a **5-second cap
+per call**, shared across clipboard fallback candidates. Clipboard writes also
+follow the requesting operation's context. Cancellation stops the helper without
+trying another candidate; if no candidate succeeds, a missing helper is
+distinguished from one that failed. `exec.CommandContext.Run` kills and waits for the owned helper PID, not a
 process group; intentionally launched application descendants are not killed or
 waited for. macOS `open` does not use `-W`. Windows open/reveal starts an owned
 copy of rdtui in a private helper mode (not a CLI command), passing the filename
@@ -131,6 +132,13 @@ A single start during a lease reopens the queued transfer if one exists; otherwi
 it receives `ErrQueueActive` and returns to queue presentation. It cannot insert
 work into the queue. Only the queue's admitted reference can finish its item.
 
+Both individual and queued transfers carry the inspected destination and the
+overwrite decision to the backend. They write to staging on the same filesystem
+and publish the complete payload at that path. Without overwrite consent, a
+file that appears during transfer survives; with consent, the old file remains
+available until publication. The direct backend requires a complete HTTP `200`
+response, including empty and chunked responses. A partial `206` is not success.
+
 `QueueSnapshot` is an immutable observation (nested mutable results are copied).
 UI polls do not drive execution. `QueueDecision` identifies queue ID and item
 index; obsolete/repeated decisions match `ErrStaleQueue`. Declining overwrite
@@ -142,8 +150,9 @@ bounds its drain wait.
 
 ### Ambiguous starts and stops require restart
 
-If aria2 returns a GID but the first status lookup fails, it remains an admitted
-waiting transfer and polling recovers. An explicit rejected start frees its
+Aria2 admission returns the acknowledged GID without waiting for progress.
+A failed first observation does not undo admission. Permanent backend loss
+stops the queue before any more items are resolved. An explicit rejected start frees its
 reservation. A transport failure after `AddURI` without a known GID matches
 `download.ErrUncertainStart`: downloader admission closes, the owned backend is
 shut down, the current queue item fails, and unstarted items are canceled. A stop
@@ -159,6 +168,8 @@ Ordinary item failures continue. Each planned unit has one success, failed,
 skipped, or canceled outcome. In-flight canceled mutations can be
 `RemoteOutcomeUnknown`; completed results survive cancellation and unstarted work
 is canceled. There is no automatic replay of ambiguous mutations.
+A request-level timeout fails that item; only interruption of the batch itself
+prevents the remaining requests.
 
 Link outcomes retain torrent ID, target index, URL, and error. Empty URLs fail.
 `ResolvedURLs` retains successful targets in order, including duplicates;
@@ -194,6 +205,9 @@ without silently falling back to OAuth. Private tokens never refresh.
 
 Concurrent device refreshes coalesce per session generation. Each caller can
 cancel its wait independently while the runtime-owned refresh remains bounded.
+Of overlapping interactive replacements for the same generation, the first
+successful commit wins. A late completion cannot persist its credentials over
+that session or return a snapshot of another login.
 Interactive replacement changes generation and serializes durable commit with
 replacement; an old refresh cannot overwrite a new session or credentials.
 
@@ -232,6 +246,12 @@ for rendering without rejecting a successful replacement session. A real
 rejection that clears the owner's current session remains actionable. Both real
 and demo composition supply this narrow read-only contract.
 
+Provider API and OAuth requests do not follow redirects. Fetching a `.torrent`
+from an external URL is an anonymous GET; upload looks up the current token
+again. Local and external torrent metadata are limited to 16 MiB. OAuth success
+responses are validated before replacing credentials; error diagnostics are
+bounded. Private-token input is masked and key contents are not logged.
+
 ## Configuration provenance and atomic replacement
 
 `config.Config` is the persisted preference DTO. `config.Repository` owns it and
@@ -267,6 +287,11 @@ download observation continues outside the progress screen at the existing caden
 Queue observations update the screen beneath a quit confirmation without replacing
 that confirmation. Canceling quit reveals any newly pending overwrite decision;
 the cancellation key can never double as authorization for that decision.
+Sort and quit dialogs keep the next key while either a queue or an individual
+download awaits overwrite confirmation. A file or target picker retains its
+source torrent, and source deletion is associated with the admitted transfer
+reference. After reauthentication the TUI resumes observing active work without
+replaying a start or confirming a pending decision.
 
 List columns adapt at 40/60/80 usable cells after marking/scrollbar space. The
 two-cell selection space is reserved in both normal and batch modes, so toggling

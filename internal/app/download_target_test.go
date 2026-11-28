@@ -20,7 +20,6 @@ func TestPrepareDownloadUsesBackendFilename(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newQueueRig(t, false)
 			dir := t.TempDir()
-			r.c.dir = dir
 			target := models.DownloadTarget{Label: tc.label, Link: "restricted"}
 			p, err := PrepareDownload(t.Context(), target, dir, func(ctx context.Context, got models.DownloadTarget) (models.UnrestrictedLink, error) {
 				if got != target || ctx != t.Context() {
@@ -37,9 +36,9 @@ func TestPrepareDownloadUsesBackendFilename(t *testing.T) {
 				t.Fatal(p, err)
 			}
 			results := make(chan startResult, 1)
-			go func() { s, e := r.c.Start(t.Context(), p.URL, p.Filename); results <- startResult{s, e} }()
+			go func() { s, e := r.c.StartPrepared(t.Context(), p, true); results <- startResult{s, e} }()
 			call := receive(t, r.b.starts)
-			if call.req.Filename != tc.want || filepath.Join(call.req.Dir, call.req.Filename) != p.Path {
+			if !call.req.Replace || call.req.Filename != tc.want || filepath.Join(call.req.Dir, call.req.Filename) != p.Path {
 				t.Fatal(call.req, p)
 			}
 			call.reply <- backendResult{download: models.ManagedDownload{GID: "terminal", Status: models.ManagedDownloadStatusComplete}}

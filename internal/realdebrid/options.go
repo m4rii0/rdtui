@@ -26,7 +26,9 @@ func WithTokenSource(source TokenSource) ClientOption {
 	return func(c *Client) { c.tokenSource = source }
 }
 
-// WithHTTPClient supplies the HTTP client. A nil client retains the default.
+// WithHTTPClient supplies transport and timeout for both request types. Provider
+// calls retain its cookie jar and never redirect; anonymous source GETs honor
+// its redirect checks and omit its jar. A nil client retains the defaults.
 func WithHTTPClient(client *http.Client) ClientOption {
 	return func(c *Client) {
 		if client != nil {

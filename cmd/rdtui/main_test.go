@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/internal/aria2"
 	"github.com/m4rii0/rdtui/internal/config"
 	"github.com/m4rii0/rdtui/internal/directdl"
+	"github.com/m4rii0/rdtui/internal/download"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
@@ -79,7 +81,7 @@ func TestCompositionMapsApplicationComponents(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := cleanupRuntime(a.Runtime, a.Close); err != nil {
+		if err := closeSession(a.Close); err != nil {
 			t.Error(err)
 		}
 	})
@@ -97,31 +99,70 @@ func TestCompositionMapsApplicationComponents(t *testing.T) {
 	}
 }
 
-func TestRuntimeCleanupUsesIndependentBudget(t *testing.T) {
-	parent, cancel := context.WithCancel(t.Context())
-	runtime := app.NewRuntime(parent)
-	cancel()
-	want := errors.New("backend close failed")
-	err := cleanupRuntime(runtime, func(ctx context.Context) error {
-		if err := ctx.Err(); err != nil {
-			t.Fatalf("cleanup inherited canceled root: %v", err)
+func TestInteractiveSessionStopsAdmissionAndDrains(t *testing.T) {
+	for _, mode := range []string{"demo", "production"} {
+		for _, exit := range []string{"quit", "signal"} {
+			t.Run(mode+"/"+exit, func(t *testing.T) {
+				if mode == "demo" {
+					t.Setenv("RDTUI_DEMO", "1")
+				} else {
+					t.Setenv("RDTUI_DEMO", "")
+				}
+				for _, key := range []string{"HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"} {
+					t.Setenv(key, t.TempDir())
+				}
+				synctest.Test(t, func(t *testing.T) {
+					parent, signal := context.WithCancel(t.Context())
+					defer signal()
+					deps, shutdown, err := interactiveSession(parent)
+					if err != nil {
+						t.Fatal(err)
+					}
+					release := make(chan struct{})
+					err = deps.Runtime.Spawn(t.Context(), func(ctx context.Context) {
+						<-ctx.Done()
+						<-release
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if exit == "signal" {
+						signal()
+						if err := deps.Runtime.Spawn(t.Context(), func(context.Context) {}); !errors.Is(err, app.ErrClosed) {
+							t.Errorf("admission after signal: %v", err)
+						}
+					}
+					start := time.Now()
+					if err := closeSession(shutdown); !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("shutdown with an undrained operation: %v", err)
+					}
+					if elapsed := time.Since(start); elapsed != 2*time.Second {
+						t.Errorf("shutdown consumed %v of fake time, want two seconds", elapsed)
+					}
+					if err := deps.Runtime.Do(t.Context(), func(context.Context) error { return nil }); !errors.Is(err, app.ErrClosed) {
+						t.Errorf("admission during shutdown: %v", err)
+					}
+					close(release)
+					if err := closeSession(shutdown); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
 		}
-		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 2*time.Second {
-			t.Fatal("cleanup is not bounded")
-		}
-		if err := runtime.Do(t.Context(), func(context.Context) error { t.Error("admitted"); return nil }); !errors.Is(err, app.ErrClosed) {
-			t.Fatal(err)
-		}
-		return want
-	})
-	if !errors.Is(err, want) {
-		t.Fatal(err)
 	}
 }
 
+type closeErrorBackend struct {
+	download.Backend
+	err error
+}
+
+func (b closeErrorBackend) Shutdown(context.Context) error { return b.err }
+
 func TestRuntimeCleanupPreservesCloseAndDrainErrors(t *testing.T) {
 	runtime := app.NewRuntime(t.Context())
+	want := errors.New("backend close failed")
+	application := &app.Application{Runtime: runtime, Downloads: app.NewDownloadCoordinator(runtime.Context(), closeErrorBackend{err: want}, "")}
 	release := make(chan struct{})
 	defer close(release)
 	t.Cleanup(func() {
@@ -135,11 +176,7 @@ func TestRuntimeCleanupPreservesCloseAndDrainErrors(t *testing.T) {
 	if err := runtime.Spawn(t.Context(), func(context.Context) { <-release }); err != nil {
 		t.Fatal(err)
 	}
-	want := errors.New("backend close failed")
-	err := cleanupRuntime(runtime, func(ctx context.Context) error {
-		<-ctx.Done()
-		return want
-	})
+	err := closeSession(application.Close)
 	if !errors.Is(err, want) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lost cleanup error: %v", err)
 	}

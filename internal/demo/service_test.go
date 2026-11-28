@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,17 +15,12 @@ import (
 
 func TestDemoSatisfiesFeatureContracts(t *testing.T) {
 	s := NewService(t.Context())
-	r := app.NewRuntime(t.Context())
-	deps := tui.Dependencies{Auth: s, Torrents: s, Downloads: s, Desktop: s, Runtime: r,
-		Batches: s.NewBatches(), Bulk: s.NewBulkQueue(r), PrepareDownload: s.PrepareDownload}
+	deps := tui.Dependencies{Auth: s, Torrents: s, Downloads: s, Desktop: s, Runtime: s.Runtime,
+		Batches: s.NewBatches(), Bulk: s.NewBulkQueue(), PrepareDownload: s.PrepareDownload}
 	t.Cleanup(func() {
-		r.Stop()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		if err := s.Close(ctx); err != nil {
-			t.Error(err)
-		}
-		if err := r.Wait(ctx); err != nil {
 			t.Error(err)
 		}
 	})
@@ -40,13 +36,13 @@ func TestDemoSatisfiesFeatureContracts(t *testing.T) {
 	if err != nil || prepared.Filename != "file.iso" {
 		t.Fatalf("prepare: %+v %v", prepared, err)
 	}
-	started, err := deps.Downloads.Start(t.Context(), prepared.URL, prepared.Filename)
+	started, err := deps.Downloads.StartPrepared(t.Context(), prepared, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	current, ok := deps.Downloads.Current()
-	if !ok || current.Ref != started.Snapshot.Ref {
-		t.Fatal("download identity not shared")
+	if !ok || current.Ref != started.Snapshot.Ref || current.Download.FilePath != prepared.Path {
+		t.Fatalf("current download did not match the prepared start: %+v", current)
 	}
 	if _, err := deps.Bulk.Start(t.Context(), app.BulkPlan{}); !errors.Is(err, app.ErrActiveDownload) {
 		t.Fatal(err)
@@ -55,15 +51,10 @@ func TestDemoSatisfiesFeatureContracts(t *testing.T) {
 
 func TestDemoBulkQueueUsesSharedAdmissionAndRunsWithoutUI(t *testing.T) {
 	s := NewService(t.Context())
-	r := app.NewRuntime(t.Context())
 	t.Cleanup(func() {
-		r.Stop()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		if err := s.Close(ctx); err != nil {
-			t.Error(err)
-		}
-		if err := r.Wait(ctx); err != nil {
 			t.Error(err)
 		}
 	})
@@ -72,7 +63,7 @@ func TestDemoBulkQueueUsesSharedAdmissionAndRunsWithoutUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := s.NewBulkQueue(r)
+	q := s.NewBulkQueue()
 	if _, err := q.Start(t.Context(), app.BulkPlan{}); !errors.Is(err, app.ErrActiveDownload) {
 		t.Fatalf("queue reused unrelated single: %v", err)
 	}
@@ -209,6 +200,9 @@ func TestDemoMultiFileMagnetSelection(t *testing.T) {
 	if err := s.SelectFiles(t.Context(), added.ID, []int{1, 3}); err != nil {
 		t.Fatal(err)
 	}
+	if !info.Files[1].Selected {
+		t.Fatal("selection changed files in an earlier detail snapshot")
+	}
 	info, err = s.TorrentInfo(t.Context(), added.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -216,4 +210,45 @@ func TestDemoMultiFileMagnetSelection(t *testing.T) {
 	if info.Status != "downloading" || !info.Files[0].Selected || info.Files[1].Selected || !info.Files[2].Selected {
 		t.Fatalf("selection was not applied: %+v", info)
 	}
+	list, err := s.ListTorrents(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(list, func(torrent models.Torrent) bool { return torrent.ID == added.ID })
+	if i < 0 || list[i].Status != info.Status || list[i].Progress != info.Progress {
+		t.Fatalf("list did not reflect selection: detail=%+v list=%+v", info, list)
+	}
+}
+
+func TestTorrentSnapshotsOwnTheirLinksAndFiles(t *testing.T) {
+	s := NewService(t.Context())
+	list, err := s.ListTorrents(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, torrent := range list {
+		if len(torrent.Links) == 0 {
+			continue
+		}
+		link := torrent.Links[0]
+		torrent.Links[0] = "modified in list"
+		info, err := s.TorrentInfo(t.Context(), torrent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Links[0] != link {
+			t.Fatal("list exposed stored links")
+		}
+		path := info.Files[0].Path
+		info.Links[0], info.Files[0].Path = "modified in detail", "modified in detail"
+		fresh, err := s.TorrentInfo(t.Context(), torrent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fresh.Links[0] != link || fresh.Files[0].Path != path {
+			t.Fatal("detail exposed stored links or files")
+		}
+		return
+	}
+	t.Fatal("demo has no torrent with links")
 }

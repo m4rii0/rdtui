@@ -89,6 +89,90 @@ func TestStartRacingWithShutdown(t *testing.T) {
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
+func TestOnlyCompleteResponsesPublishToPreparedPath(t *testing.T) {
+	for _, tc := range []struct {
+		name                                string
+		status                              int
+		body, length, contentRange          string
+		existing, replace, chunked, success bool
+	}{
+		{name: "late collision", status: 200, body: "new", existing: true},
+		{name: "confirmed replacement", status: 200, body: "new", existing: true, replace: true, success: true},
+		{name: "short replacement", status: 200, body: "short", length: "20", existing: true, replace: true},
+		{name: "partial", status: 206, body: "half", contentRange: "bytes 0-3/8"},
+		{name: "no content", status: 204},
+		{name: "empty object", status: 200, length: "0", success: true},
+		{name: "chunked", status: 200, body: "unmeasured", chunked: true, success: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				close(entered)
+				<-release
+				if tc.length != "" {
+					w.Header().Set("Content-Length", tc.length)
+				}
+				if tc.contentRange != "" {
+					w.Header().Set("Content-Range", tc.contentRange)
+				}
+				w.WriteHeader(tc.status)
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			m := NewManager()
+			dir := t.TempDir()
+			final := filepath.Join(dir, "object")
+			d, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{
+				URL: server.URL, Dir: dir, Filename: "object", Replace: tc.replace,
+			})
+			if err != nil || d.FilePath != final {
+				t.Fatal(d, err)
+			}
+			<-entered
+			if tc.existing {
+				if err := os.WriteFile(final, []byte("old"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unblock()
+			m.wg.Wait()
+			status, err := m.DownloadStatus(t.Context(), d.GID)
+			if err != nil || status.IsComplete() != tc.success || !status.IsTerminal() || status.FilePath != final {
+				t.Fatal(status, err)
+			}
+			data, readErr := os.ReadFile(final)
+			switch {
+			case tc.success:
+				if readErr != nil || string(data) != tc.body {
+					t.Fatal(string(data), readErr)
+				}
+			case tc.existing:
+				if readErr != nil || string(data) != "old" {
+					t.Fatal(string(data), readErr)
+				}
+			default:
+				if !errors.Is(readErr, os.ErrNotExist) {
+					t.Fatalf("unexpected publication: %q (%v)", data, readErr)
+				}
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if entry.Name() != "object" {
+					t.Fatalf("staging left behind: %s", entry.Name())
+				}
+			}
+		})
+	}
+}
+
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // The transport acknowledges cancellation but cannot finish until released.

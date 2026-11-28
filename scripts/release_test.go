@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/m4rii0/rdtui/internal/update"
 )
 
 type releaseFixture struct {
@@ -155,62 +158,30 @@ func TestReleaseVersionRejectsInvalidArguments(t *testing.T) {
 	}
 }
 
-// workflowCommands extracts the actual shell blocks, in workflow order, without
-// introducing a YAML dependency. actionlint validates the full workflow syntax.
-func workflowCommands(t *testing.T, names ...string) string {
-	t.Helper()
+// The runner stops after a failed step. Verify the wiring across the attestation
+// boundary as well as exercising the scripts on either side of it.
+func TestReleaseWorkflowGatesPublication(t *testing.T) {
 	data, err := os.ReadFile("../.github/workflows/release.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var script strings.Builder
-	var found []string
-	var name string
-	inRun := false
-	for line := range strings.SplitSeq(string(data), "\n") {
-		if value, ok := strings.CutPrefix(line, "      - name: "); ok {
-			name, inRun = value, false
-			continue
-		}
-		if !slices.Contains(names, name) {
-			continue
-		}
-		if value, ok := strings.CutPrefix(line, "        run: "); ok {
-			found = append(found, name)
-			inRun = value == "|"
-			if !inRun {
-				script.WriteString(value + "\n")
-			}
-			continue
-		}
-		if inRun {
-			if value, ok := strings.CutPrefix(line, "          "); ok {
-				script.WriteString(value + "\n")
-			} else if line != "" {
-				inRun = false
-			}
+	remaining := string(data)
+	for _, step := range []string{"run: bash scripts/release-prepare.sh", "run: bash scripts/release-build.sh", "uses: actions/attest@", "run: bash scripts/release-publish.sh"} {
+		var ok bool
+		_, remaining, ok = strings.Cut(remaining, step)
+		if !ok {
+			t.Fatalf("missing or out-of-order release step: %s", step)
 		}
 	}
-	for _, name := range names {
-		if !slices.Contains(found, name) {
-			t.Fatalf("workflow has no run block named %q", name)
-		}
-	}
-	return script.String()
 }
 
 func TestReleasePrepareOutputsRC(t *testing.T) {
 	f := newReleaseFixture(t)
 	f.git("tag", "v1.2.3")
 	f.git("tag", "v1.3.0-rc.9")
-	calculator, err := os.ReadFile(filepath.Join(f.root, "scripts/release-version.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.write("scripts/release-version.sh", string(calculator), 0o644)
 	f.env = []string{"BUMP=minor", "CHANNEL=rc", "GITHUB_OUTPUT=" + filepath.Join(f.dir, "output"),
 		"GITHUB_STEP_SUMMARY=" + filepath.Join(f.dir, "summary")}
-	out, err := f.command("bash", "-euo", "pipefail", "-c", workflowCommands(t, "Calculate next version")).CombinedOutput()
+	out, err := f.command("bash", filepath.Join(f.root, "scripts/release-prepare.sh")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("prepare: %v\n%s", err, out)
 	}
@@ -222,75 +193,209 @@ func TestReleasePrepareOutputsRC(t *testing.T) {
 	}
 }
 
+// Run the real build-all recipe into a temporary directory. Replace only the
+// expensive verification/compiler calls and the GitHub API; the tag remote is
+// a bare repository inside the fixture.
+func (f *releaseFixture) setupBuild(version string) {
+	f.t.Helper()
+	makePath, err := exec.LookPath("make")
+	if err != nil {
+		f.t.Skip("release build requires make")
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		f.t.Skip("release build requires sha256sum")
+	}
+	for _, file := range []string{"Makefile", "internal/update/targets.txt"} {
+		data, err := os.ReadFile(filepath.Join(f.root, file))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		f.write(file, string(data), 0o644)
+	}
+	f.git("init", "--bare", "--quiet", "remote.git")
+	f.git("remote", "add", "origin", filepath.Join(f.dir, "remote.git"))
+	f.write("tools/make", `#!/bin/sh
+set -eu
+case "$1" in
+  verify|test-race) test "$1" != "${FAIL_STAGE:-}";;
+  *) exec "$REAL_MAKE" "$@" BIN_DIR=bin GO=./tools/compiler;;
+esac
+`, 0o755)
+	f.write("tools/compiler", `#!/bin/sh
+set -eu
+while [ "$1" != "-o" ]; do
+  if [ "$1" = "-ldflags" ]; then shift; version=${1##*=}; fi
+  shift
+done
+out=$2
+if [ "${FAIL_STAGE:-}" = version ]; then version=wrong; fi
+printf '#!/bin/sh\n# %s/%s\necho "rdtui %s"\n' "$GOOS" "$GOARCH" "$version" > "$out"
+chmod +x "$out"
+`, 0o755)
+	f.env = []string{"PATH=" + filepath.Join(f.dir, "tools") + ":" + os.Getenv("PATH"),
+		"FIXTURE=" + f.dir, "REAL_MAKE=" + makePath, "NEW_VERSION=" + version,
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=tag.gpgSign", "GIT_CONFIG_VALUE_0=false"}
+}
+
+func (f *releaseFixture) verifiedAssets() []string {
+	f.t.Helper()
+	checksums, err := update.ParseChecksums([]byte(f.read("bin/checksums.txt")))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	assets := []string{"bin/checksums.txt"}
+	for line := range strings.Lines(f.read("internal/update/targets.txt")) {
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			f.t.Fatalf("invalid target: %q", line)
+		}
+		platform := update.Platform{OS: fields[0], Arch: fields[1]}
+		name, err := platform.AssetName()
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		path := "bin/" + name
+		binary := f.read(path)
+		if !strings.Contains(binary, "# "+platform.OS+"/"+platform.Arch+"\n") {
+			f.t.Fatalf("%s was not built for %+v", name, platform)
+		}
+		if err := update.VerifySHA256([]byte(binary), checksums[name]); err != nil {
+			f.t.Fatalf("checksum for %s: %v", name, err)
+		}
+		assets = append(assets, path)
+	}
+	return assets
+}
+
 func TestReleasePublication(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		channel  string
 		version  string
-		existing string
+		priorTag string
+		action   string
 		want     []string
 	}{
-		{"rc", "rc", "v1.3.0-rc.10", "0", []string{"--prerelease", "--latest=false"}},
-		{"stable", "stable", "v1.3.0", "0", []string{"--latest"}},
-		{"existing", "rc", "v1.3.0-rc.10", "1", nil},
+		{"rc", "rc", "v1.3.0-rc.10", "", "create", []string{"--prerelease", "--latest=false"}},
+		{"stable", "stable", "v1.3.0", "", "create", []string{"--latest"}},
+		{"retry existing release", "rc", "v1.3.0-rc.10", "both", "upload", nil},
+		{"retry fresh checkout", "stable", "v1.3.0", "remote", "create", []string{"--latest"}},
+		{"retry unpushed tag", "stable", "v1.3.0", "local", "create", []string{"--latest"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newReleaseFixture(t)
-			// Mock only the external GitHub API boundary; run the real workflow shell.
+			f.setupBuild(tt.version)
 			f.write("tools/gh", "#!/bin/sh\n"+
-				"printf '%s\\0' \"$@\" > \"$GH_LOG\"\n"+
-				"if [ \"$2\" = view ]; then [ \"$GH_EXISTS\" = 1 ]; fi\n", 0o755)
-			f.env = []string{"PATH=" + filepath.Join(f.dir, "tools") + ":" + os.Getenv("PATH"),
-				"NEW_VERSION=" + tt.version, "CHANNEL=" + tt.channel, "GH_EXISTS=" + tt.existing,
-				"GH_LOG=" + filepath.Join(f.dir, "gh-args")}
-			assets := []string{"bin/rdtui-linux-amd64", "bin/checksums.txt"}
-			for _, asset := range assets {
-				f.write(asset, "fixture", 0o644)
+				"if [ \"$2\" = view ]; then [ \"$3\" = \"$NEW_VERSION\" ] && [ \"$GH_ACTION\" = upload ]; exit $?; fi\n"+
+				"if [ \"$2\" = create ] && [ \"${FAIL_CREATE:-}\" = 1 ]; then exit 1; fi\n"+
+				"printf '%s\\0' \"$@\" > \"$FIXTURE/gh-args\"\n", 0o755)
+			f.env = append(f.env, "CHANNEL="+tt.channel, "GH_ACTION="+tt.action)
+			if out, err := f.command("bash", filepath.Join(f.root, "scripts/release-build.sh")).CombinedOutput(); err != nil {
+				t.Fatalf("build: %v\n%s", err, out)
 			}
-			out, err := f.command("bash", "-euo", "pipefail", "-c", workflowCommands(t, "Publish GitHub release")).CombinedOutput()
-			if err != nil {
+			publish := filepath.Join(f.root, "scripts/release-publish.sh")
+			ref := "refs/tags/" + tt.version
+			var originalTag string
+			switch tt.priorTag {
+			case "both", "remote":
+				first := f.command("bash", publish)
+				first.Env = append(first.Env, "GH_ACTION=create", "FAIL_CREATE=1")
+				if out, err := first.CombinedOutput(); err == nil {
+					t.Fatalf("expected first publication to fail after push: %s", out)
+				}
+				originalTag = f.git("--git-dir", "remote.git", "rev-parse", "--verify", ref)
+				if tt.priorTag == "remote" {
+					f.git("tag", "-d", tt.version)
+				}
+			case "local":
+				f.git("-c", "user.name=Release Test", "-c", "user.email=test@example.com", "tag", "-a", tt.version, "-m", "previous attempt")
+				originalTag = f.git("rev-parse", ref)
+			}
+			if out, err := f.command("bash", publish).CombinedOutput(); err != nil {
 				t.Fatalf("publish: %v\n%s", err, out)
 			}
-			want := append([]string{"release", "create", tt.version}, assets...)
-			if tt.existing == "1" {
-				want[1] = "upload"
-				want = append(want, "--clobber")
-			} else {
-				want = append(want, "--verify-tag")
-				want = append(want, tt.want...)
-				want = append(want, "--title", tt.version, "--notes", "Release "+tt.version)
+			if originalTag != "" && f.git("--git-dir", "remote.git", "rev-parse", ref) != originalTag {
+				t.Fatal("retry replaced the original tag object")
+			}
+			if got := f.git("--git-dir", "remote.git", "tag", "--list"); got != tt.version {
+				t.Fatalf("remote tags = %q, want %q", got, tt.version)
 			}
 			got := strings.Split(strings.TrimSuffix(f.read("gh-args"), "\x00"), "\x00")
-			if !slices.Equal(got, want) {
-				t.Fatalf("gh args = %q; want %q", got, want)
+			want := f.verifiedAssets()
+			if tt.action == "upload" {
+				want = append(want, "--clobber")
+			} else {
+				want = append(want, "--verify-tag", "--title="+tt.version, "--notes=Release "+tt.version)
+				want = append(want, tt.want...)
+			}
+			if len(got) < 3 || !slices.Equal(got[:3], []string{"release", tt.action, tt.version}) {
+				t.Fatalf("wrong gh command: %q", got)
+			}
+			// Preserve flag/value pairing, but allow independent flags and assets
+			// to appear in any order.
+			var options []string
+			for i := 3; i < len(got); i++ {
+				arg := got[i]
+				if (arg == "--title" || arg == "--notes") && i+1 < len(got) {
+					i++
+					arg += "=" + got[i]
+				}
+				options = append(options, arg)
+			}
+			slices.Sort(options)
+			slices.Sort(want)
+			if !slices.Equal(options, want) {
+				t.Fatalf("gh options/assets = %q, want %q", options, want)
+			}
+		})
+	}
+}
+
+func TestReleaseRejectsConflictingTag(t *testing.T) {
+	const version = "v1.3.0"
+	const ref = "refs/tags/" + version
+	for _, conflict := range []string{"local", "remote"} {
+		t.Run(conflict, func(t *testing.T) {
+			f := newReleaseFixture(t)
+			f.setupBuild(version)
+			f.env = append(f.env, "CHANNEL=stable")
+			f.write("tools/gh", "#!/bin/sh\necho called >> \"$FIXTURE/gh-log\"\n", 0o755)
+			old := f.git("rev-parse", "HEAD")
+			f.git("-c", "user.name=Release Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "release candidate")
+			local, remote := f.git("rev-parse", "HEAD"), old
+			if conflict == "local" {
+				local, remote = remote, local
+			}
+			f.git("tag", version, local)
+			f.git("push", "origin", remote+":"+ref)
+			out, err := f.command("bash", filepath.Join(f.root, "scripts/release-publish.sh")).CombinedOutput()
+			if err == nil || !strings.Contains(string(out), conflict+" tag "+version) {
+				t.Fatalf("expected %s tag conflict: %v\n%s", conflict, err, out)
+			}
+			if f.git("rev-parse", ref) != local || f.git("--git-dir", "remote.git", "rev-parse", ref) != remote {
+				t.Fatal("conflicting tags changed")
+			}
+			if _, err := os.Stat(filepath.Join(f.dir, "gh-log")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("release API called after tag conflict: %v", err)
 			}
 		})
 	}
 }
 
 func TestReleaseFailureDoesNotPushTag(t *testing.T) {
-	for _, tt := range []struct {
-		name     string
-		makeExit string
-	}{
-		{"verification", "1"},
-		{"checksums", "0"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
+	for _, stage := range []string{"verify", "test-race", "version", "checksums"} {
+		t.Run(stage, func(t *testing.T) {
 			f := newReleaseFixture(t)
-			remote := filepath.Join(f.dir, "remote.git")
-			f.git("init", "--bare", "--quiet", remote)
-			f.git("remote", "add", "origin", remote)
-			f.write("tools/make", "#!/bin/sh\nexit \"${MAKE_EXIT:-0}\"\n", 0o755)
-			f.env = []string{"PATH=" + filepath.Join(f.dir, "tools") + ":" + os.Getenv("PATH"),
-				"NEW_VERSION=v1.3.0-rc.10", "MAKE_EXIT=" + tt.makeExit}
-			// No bin directory: checksum generation must fail if verification succeeds.
-			out, err := f.command("bash", "-euo", "pipefail", "-c",
-				workflowCommands(t, "Verify", "Generate checksums", "Tag release")).CombinedOutput()
+			f.setupBuild("v1.3.0-rc.10")
+			f.env = append(f.env, "FAIL_STAGE="+stage)
+			if stage == "checksums" {
+				f.write("tools/sha256sum", "#!/bin/sh\nexit 1\n", 0o755)
+			}
+			out, err := f.command("bash", filepath.Join(f.root, "scripts/release-build.sh")).CombinedOutput()
 			if err == nil {
 				t.Fatalf("expected failed workflow: %s", out)
 			}
-			if tags := f.git("--git-dir", remote, "tag", "--list"); tags != "" {
+			if tags := f.git("--git-dir", "remote.git", "tag", "--list"); tags != "" {
 				t.Fatalf("failed workflow pushed tags: %s", tags)
 			}
 		})

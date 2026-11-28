@@ -170,7 +170,8 @@ The app stores the resulting user-bound credentials locally and reuses them on l
 
 If you prefer, choose token auth and paste your Real-Debrid private API token.
 
-The token is validated before the torrent UI is enabled.
+The token field masks typed and pasted text. Debug logs omit the contents of
+keypresses. The token is validated before the torrent UI is enabled.
 
 You can also provide it through:
 
@@ -187,7 +188,9 @@ Credential precedence is:
 Invalid explicit private tokens report an error rather than falling back to device
 auth. Device tokens refresh automatically before authenticated requests when
 missing or within one minute of expiry. Concurrent requests share a refresh;
-private tokens do not use OAuth refresh.
+private tokens do not use OAuth refresh. Signing in with a device leaves a
+configured private token in place. To use device credentials on the next launch,
+unset `RDTUI_PRIVATE_TOKEN` and remove the saved `private_token` from `config.json`.
 
 New device credentials (including rotated refresh tokens) must be saved before
 API use. If saving fails, the app reports a persistence error and retains the new
@@ -222,6 +225,10 @@ Example:
 - `default_download_dir` controls where local downloads are saved. If omitted, it defaults to `~/Downloads`.
 - `download_backend` supports `aria2` or `direct`. If omitted or invalid, it defaults to `direct`.
 - `aria2c_path` is optional and only used when `download_backend` is `aria2`. Leave it empty to use `aria2c` from `PATH`.
+- `api_base_url` and `oauth_base_url` optionally select the endpoints that receive
+  API and OAuth credentials. Use trusted HTTP(S) base URLs without credentials,
+  query strings, or fragments. Environment overrides take precedence over these
+  preferences; omitted endpoints use Real-Debrid.
 - Older `external_command` entries are ignored by the managed download flow and will disappear the next time `rdtui` saves config.
 
 Behavior summary:
@@ -232,7 +239,8 @@ Environment overrides (`RDTUI_PRIVATE_TOKEN`, `RDTUI_API_BASE_URL`, and
 `RDTUI_OAUTH_BASE_URL`) affect runtime configuration, not unrelated preference
 saves. An explicitly entered token is saved as entered. Configuration and device
 credentials use atomic file replacement; a failed save preserves the previous
-file. Restart after changing backend or download-directory settings.
+file. Concurrent updates are serialized within one application instance only.
+Restart after changing backend or download-directory settings.
 
 ### `auth.json`
 
@@ -309,6 +317,9 @@ Download progress view (`d`):
 Press `d` on a ready torrent to resolve the selected target and start a managed local download. `rdtui` shows a dedicated progress screen and lets you refresh progress, open the completed file, reveal it in its directory, or delete the source torrent once the download has completed.
 
 If target file already exists in `default_download_dir`, `rdtui` pauses first and asks whether you want to download it again, showing current local size and size difference when remote size is known.
+The existing file stays available until the replacement download finishes. If a
+file appears after the destination was checked and no replacement was authorized,
+the download reports a conflict and leaves that file untouched.
 
 In batch mode, press `d` after marking at least two completed torrents to create a bulk download queue. The `d` shortcut is dimmed when fewer than two marked torrents are `downloaded`. The queue defaults to the current table order, lets you reorder torrents, asks which files to download when a torrent has multiple downloadable files (single-target torrents are auto-selected), and asks for final confirmation before starting. Bulk downloads run sequentially and continue after individual failures; the summary reports completed, failed, skipped, and partial results. If a target file already exists in the download directory, you are asked whether to re-download it before that file's download starts.
 
@@ -345,7 +356,7 @@ For torrents in `waiting_files_selection`, the app preselects the largest file b
 
 ### Local `.torrent` Import
 
-The file browser only shows directories and `.torrent` files. You can select multiple `.torrent` files before importing them as a batch.
+The file browser only shows directories and `.torrent` files. You can select multiple `.torrent` files before importing them as a batch. Local and remote `.torrent` metadata files can be up to 16 MiB; this limit does not apply to downloaded content.
 `Ctrl+A` toggles all files shown in the current directory without clearing
 files selected in other directories.
 

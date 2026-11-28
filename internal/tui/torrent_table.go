@@ -263,19 +263,6 @@ func torrentMatchString(t models.Torrent) string {
 	return strings.Join(fields[:], " ")
 }
 
-func filterTorrents(torrents []models.Torrent, query string) []models.Torrent {
-	source := make([]string, len(torrents))
-	for i, t := range torrents {
-		source[i] = torrentMatchString(t)
-	}
-	matches := fuzzy.Find(query, source)
-	result := make([]models.Torrent, 0, len(matches))
-	for _, match := range matches {
-		result = append(result, torrents[match.Index])
-	}
-	return result
-}
-
 type filterResult struct {
 	torrent models.Torrent
 	indices []int

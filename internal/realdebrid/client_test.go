@@ -8,9 +8,12 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,16 +61,25 @@ func TestParseTimeUsesLocalTimezoneWhenMissingOffset(t *testing.T) {
 	}
 }
 
-func TestParseTimeUsesLocalWallTimeWhenUTCMarked(t *testing.T) {
+func TestProviderTimeUsesLocalWallClockPrefix(t *testing.T) {
 	loc := time.FixedZone("TEST", 2*60*60)
 	original := time.Local
 	time.Local = loc
 	t.Cleanup(func() { time.Local = original })
 
-	got := parseTime("2026-05-05T21:23:00Z")
 	want := time.Date(2026, 5, 5, 21, 23, 0, 0, loc)
-	if !got.Equal(want) || got.Location() != loc {
-		t.Fatalf("parseTime() = %v (%v), want %v (%v)", got, got.Location(), want, loc)
+	for _, input := range []string{
+		"2026-05-05T21:23:00Z", "2026-05-05T21:23:00-07:00",
+		"2026-05-05 21:23:00.123+03:00", "2026-05-05T21:23:00invalid-suffix",
+	} {
+		if got := parseTime(input); got != want {
+			t.Errorf("parseTime(%q) = %v, want %v", input, got, want)
+		}
+	}
+	for _, input := range []string{"", "2026-05-05", "2026-02-30T21:23:00Z"} {
+		if got := parseTime(input); !got.IsZero() {
+			t.Errorf("parseTime(%q) = %v, want zero", input, got)
+		}
 	}
 }
 
@@ -487,6 +499,202 @@ func TestMutationNotAutomaticallyReplayed(t *testing.T) {
 	}
 }
 
+func TestDevicePollResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		pending    bool
+	}{
+		{"pending", `{"error":"authorization_pending"}`, 400, true},
+		{"legacy denied", `{"error":"access_denied"}`, 403, true},
+		{"not yet available", `{"error":"not_found"}`, 404, true},
+		{"legacy JSON 404", `{}`, 404, true},
+		{"user refusal", `{"error":"access_denied","error_description":"The user denied access."}`, 403, false},
+		{"permission denied", `{"error":"permission_denied","error_code":9}`, 403, false},
+		{"expired", `{"error":"expired_token"}`, 404, false},
+		{"rate limited", `{"error":"slow_down","error_code":5}`, 429, false},
+		{"gateway", `authorization_pending`, 404, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			_, _, err := NewClient("", "", server.URL).PollDeviceCredentials(t.Context(), "client", "device")
+			if errors.Is(err, ErrAuthorizationPending) != tc.pending {
+				t.Fatalf("poll: %v", err)
+			}
+			if !tc.pending {
+				if detail, ok := errors.AsType[*APIError](err); !ok || detail.StatusCode != tc.status {
+					t.Fatalf("lost status: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestInvalidOAuthResponses(t *testing.T) {
+	for _, tc := range []struct{ endpoint, body string }{
+		{"/device/code", `{}`},
+		{"/device/credentials", `{"client_id":"id"}`},
+		{"/device/credentials", `{"client_secret":"secret"}`},
+		{"/token", `{"refresh_token":"refresh","expires_in":3600}`},
+		{"/token", `{"access_token":"access","expires_in":3600}`},
+		{"/token", `{"access_token":"access\ninvalid","refresh_token":"refresh","expires_in":3600}`},
+		{"/token", `{"access_token":"access","refresh_token":"refresh","expires_in":0}`},
+		{"/token", `{"access_token":"access","refresh_token":"refresh","expires_in":-1}`},
+		{"/token", `{"access_token":"access","refresh_token":"refresh","expires_in":3600,"token_type":"unknown"}`},
+		{"/token", `{"access_token":"access","refresh_token":"refresh","expires_in":3600} garbage`},
+	} {
+		t.Run(tc.endpoint+"/"+tc.body, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.endpoint {
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			client := NewClient("", "", server.URL)
+			var err error
+			switch tc.endpoint {
+			case "/token":
+				_, err = client.RefreshToken(t.Context(), "client", "secret", "refresh")
+			case "/device/credentials":
+				_, _, err = client.PollDeviceCredentials(t.Context(), "client", "device")
+			case "/device/code":
+				_, err = client.StartDeviceAuth(t.Context(), "client")
+			}
+			if !errors.Is(err, ErrInvalidOAuthResponse) {
+				t.Fatalf("invalid success: %v", err)
+			}
+		})
+	}
+}
+
+func TestProviderRedirectsNeverReplayOrRejectSession(t *testing.T) {
+	var forwarded atomic.Int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwarded.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer other.Close()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer provider.Close()
+	client := NewClient("token", provider.URL, provider.URL, WithHTTPClient(provider.Client()),
+		WithAuthErrorHandler(func(string, *APIError) error { t.Error("misattributed rejection"); return nil }))
+	_, userErr := client.User(t.Context())
+	_, mutationErr := client.AddMagnet(t.Context(), "magnet:test")
+	_, oauthErr := client.ExchangeDeviceToken(t.Context(), "client", "secret", "code")
+	for _, err := range []error{userErr, mutationErr, oauthErr} {
+		if detail, ok := errors.AsType[*APIError](err); !ok || detail.StatusCode != http.StatusTemporaryRedirect {
+			t.Errorf("redirect result: %v", err)
+		}
+	}
+	if count := forwarded.Load(); count != 0 {
+		t.Fatalf("redirect target received %d requests", count)
+	}
+}
+
+func TestAnonymousTorrentRedirectThenAuthenticatedUpload(t *testing.T) {
+	var sourceReads, uploads atomic.Int32
+	var refused atomic.Bool
+	anonymous := func(r *http.Request) {
+		if r.Method != "GET" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Errorf("unexpected source request: %s %+v", r.Method, r.Header)
+		}
+		sourceReads.Add(1)
+	}
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		anonymous(r)
+		if refused.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, "torrent metadata")
+	}))
+	defer other.Close()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/source" {
+			anonymous(r)
+			http.Redirect(w, r, other.URL, http.StatusFound)
+			return
+		}
+		uploads.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/torrents/addTorrent" || string(body) != "torrent metadata" || r.Header.Get("Authorization") != "Bearer current" {
+			t.Errorf("unexpected upload: %s %s %+v", r.URL.Path, body, r.Header)
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":"added"}`)
+	}))
+	defer provider.Close()
+	available := false
+	client := NewClient("", provider.URL, "", WithTokenSource(func(context.Context) (string, error) {
+		if !available {
+			return "", errors.New("no active session")
+		}
+		if sourceReads.Load() == 0 {
+			return "previous", nil
+		}
+		return "current", nil
+	}), WithAuthErrorHandler(func(string, *APIError) error { t.Error("source rejected session"); return nil }))
+	if _, err := client.AddTorrentURL(t.Context(), provider.URL+"/source"); err == nil || sourceReads.Load() != 0 {
+		t.Fatalf("source fetched before authentication: %v", err)
+	}
+	available = true
+	added, err := client.AddTorrentURL(t.Context(), provider.URL+"/source")
+	if err != nil || added.ID != "added" || uploads.Load() != 1 || sourceReads.Load() != 2 {
+		t.Fatalf("redirected upload: %+v, %v", added, err)
+	}
+	refused.Store(true)
+	_, err = client.AddTorrentURL(t.Context(), provider.URL+"/source")
+	if _, ok := errors.AsType[*APIError](err); ok || err == nil || !strings.Contains(err.Error(), "source returned HTTP 401") || uploads.Load() != 1 {
+		t.Fatalf("source failure: %v", err)
+	}
+}
+
+func TestTorrentAndProviderErrorSizeLimits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user" {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, strings.Repeat("x", maxErrorBytes+1))
+			return
+		}
+		if r.URL.Path != "/source" {
+			t.Error("oversized torrent reached upload")
+			return
+		}
+		chunk := make([]byte, 1<<16)
+		for range maxTorrentBytes / len(chunk) {
+			_, _ = w.Write(chunk)
+		}
+		_, _ = w.Write([]byte{1})
+	}))
+	defer server.Close()
+	client := NewClient("token", server.URL, server.URL)
+	path := filepath.Join(t.TempDir(), "big.torrent")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, maxTorrentBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	_, fileErr := client.AddTorrentPath(t.Context(), path)
+	_, sourceErr := client.AddTorrentURL(t.Context(), server.URL+"/source")
+	for _, err := range []error{fileErr, sourceErr} {
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Errorf("oversized torrent: %v", err)
+		}
+	}
+	_, err := client.User(t.Context())
+	if detail, ok := errors.AsType[*APIError](err); !ok || detail.StatusCode != http.StatusBadGateway || len(detail.Message) > maxErrorBytes {
+		t.Fatalf("oversized provider error: %v", err)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -498,4 +706,14 @@ func setTestVersion(t *testing.T, value string) {
 	t.Cleanup(func() {
 		version.Version = previous
 	})
+}
+func TestDeviceCodeWithoutPollingInterval(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"device_code":"d","user_code":"u","verification_url":"https://example.test/device","expires_in":90}`)
+	}))
+	defer server.Close()
+	code, err := NewClient("", server.URL, server.URL).StartDeviceAuth(t.Context(), "")
+	if err != nil || code.Interval != 5 {
+		t.Fatalf("device grant without interval: %+v, %v", code, err)
+	}
 }

@@ -17,7 +17,15 @@ type PreparedDownload struct {
 	Exists                     bool
 }
 
-// PrepareDownload inspects exactly the destination that Start will submit to
+func (p PreparedDownload) request(defaultDir string, replace bool) models.ManagedDownloadRequest {
+	dir, name := defaultDir, downloadFilename(p.URL, p.Filename)
+	if p.Path != "" {
+		dir, name = filepath.Dir(p.Path), filepath.Base(p.Path)
+	}
+	return models.ManagedDownloadRequest{URL: p.URL, Dir: dir, Filename: name, Replace: replace}
+}
+
+// PrepareDownload inspects exactly the destination that StartPrepared will submit to
 // either backend. Both single and queued flows can share this preparation.
 func PrepareDownload(ctx context.Context, target models.DownloadTarget, dir string, resolve func(context.Context, models.DownloadTarget) (models.UnrestrictedLink, error), stat func(string) (int64, bool, error)) (PreparedDownload, error) {
 	if err := ctx.Err(); err != nil {

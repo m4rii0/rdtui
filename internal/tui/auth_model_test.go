@@ -4,14 +4,119 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/internal/auth"
+	"github.com/m4rii0/rdtui/internal/debug"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
+
+type rejectedPrivateToken struct {
+	AuthService
+	submitted string
+}
+
+func (s *rejectedPrivateToken) AuthenticateWithToken(_ context.Context, token string, _ bool) (*models.AuthSession, error) {
+	s.submitted = token
+	return nil, errors.New("provider rejected " + token)
+}
+
+func TestPrivateTokenEntryAndDiagnostics(t *testing.T) {
+	const typed, pasted = "雪魚", "PASTE-PRIVATE-5921"
+	if os.Getenv("RDTUI_PRIVATE_INPUT_TEST") == "" {
+		// Init owns a process-wide file. Run the interactive sequence in its
+		// own process so later tests cannot append to this test's log.
+		cache := t.TempDir()
+		t.Setenv("HOME", cache)
+		t.Setenv("XDG_CACHE_HOME", cache)
+		t.Setenv("LocalAppData", cache)
+		t.Setenv("RDTUI_DEBUG", "1")
+		t.Setenv("RDTUI_PRIVATE_INPUT_TEST", "1")
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPrivateTokenEntryAndDiagnostics$")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("token input failed: %v\n%s", err, output)
+		}
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "rdtui", "debug.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		log := string(data)
+		if !strings.Contains(log, string(modeTokenInput)) || strings.ContainsAny(log, typed) || strings.Contains(log, pasted) {
+			t.Fatal("expected private input diagnostics without any token characters")
+		}
+		return
+	}
+	debug.Init()
+	auth := &rejectedPrivateToken{}
+	m := NewModel(Dependencies{Auth: auth, Runtime: newTestRuntime(t)})
+	m.mode, m.width, m.height = modeAuthChoice, 120, 30
+	m, _ = uxRune(m, 't')
+	tokenEntry := m.auth.Generation
+	for _, r := range typed {
+		m, _ = uxRune(m, r)
+		if strings.ContainsAny(ansi.Strip(renderView(m)), typed) {
+			t.Fatal("typed token character was visible")
+		}
+	}
+	paste, _ := m.Update(tea.PasteMsg{Content: pasted})
+	m = paste.(Model)
+	if strings.Contains(ansi.Strip(renderView(m)), pasted) {
+		t.Fatal("pasted token was visible")
+	}
+	m, submit := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	rejected, _ := m.Update(submit())
+	m = rejected.(Model)
+	if auth.submitted != typed+pasted || m.mode != modeTokenInput || m.errText == "" || strings.Contains(ansi.Strip(renderView(m)), pasted) {
+		t.Fatal("submission was corrupted or failed to keep input private")
+	}
+	m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.input.Value() != "" || m.mode != modeAuthChoice {
+		t.Fatal("cancel retained private field")
+	}
+	loggedIn, _ := m.Update(authMsg{session: &models.AuthSession{User: models.User{Username: "test"}}})
+	url, _ := loggedIn.(Model).handleShortcutAction(actionOpenURLInput)
+	url, _ = url.Update(tokenInputResult{tokenEntry, tea.PasteMsg{Content: pasted}})
+	if url.(Model).input.Value() != "" {
+		t.Fatal("late private clipboard read was delivered to URL input")
+	}
+	url, _ = url.Update(tea.PasteMsg{Content: "https://example.test/visible"})
+	if !strings.Contains(ansi.Strip(renderView(url.(Model))), "https://example.test/visible") {
+		t.Fatal("ordinary URL input did not restore normal echo")
+	}
+}
+
+func TestSessionRecoveryObservesStandaloneTransfer(t *testing.T) {
+	session := &models.AuthSession{User: models.User{Username: "replacement"}}
+	for _, login := range []tea.Msg{bootstrapMsg{session: session}, authMsg{session: session}, devicePollMsg{session: session}} {
+		ref := app.DownloadRef{Generation: 3, GID: "active"}
+		transfer := models.ManagedDownload{GID: ref.GID, Filename: "movie", Status: models.ManagedDownloadStatusActive}
+		downloads := &downloadOnlyFake{ref: ref, current: app.DownloadSnapshot{Ref: ref, Download: transfer}}
+		m := NewModel(Dependencies{Downloads: downloads, Torrents: &bulkFileSelectionTestService{}, Runtime: newTestRuntime(t)})
+		m.mode = modeDownload
+		m.showTransfer(ref, transfer)
+		_ = m.pollDownload()
+		rejected, _ := m.Update(torrentsMsg{err: auth.ErrNoValidCredentials})
+		m = rejected.(Model)
+		if m.mode != modeAuthChoice || m.downloadPoll.InFlight {
+			t.Fatal("rejection did not suspend observation")
+		}
+		m = applySessionRefresh(t, m, login)
+		if !m.download.IsComplete() || m.downloadRef != ref || downloads.prepared != (app.PreparedDownload{}) {
+			t.Fatalf("%T did not observe completion of the retained transfer", login)
+		}
+	}
+}
 
 type cancelingService struct {
 	AuthService

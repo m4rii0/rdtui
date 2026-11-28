@@ -86,22 +86,10 @@ func TestCompositionQueueRejectionIsConsumedBeforeReauthentication(t *testing.T)
 		t.Error("rejection snapshot was not retained for display and acknowledgement")
 	}
 
-	updated, _ := m.Update(authMsg{session: &models.AuthSession{User: models.User{Username: "replacement"}}})
-	m = updated.(Model)
-	updated, _ = m.handleDownloadAction()
-	m = updated.(Model)
-	if m.mode != modeBulkDownload {
-		t.Fatal("could not reopen background queue after login")
-	}
 	queue.snapshot = snapshot
-	updated, poll := m.handleShortcutAction(actionRefresh)
-	m = updated.(Model)
-	if poll == nil {
-		t.Fatal("reopened queue did not poll")
-	}
-	updated, _ = m.Update(poll())
-	m = updated.(Model)
-	if m.mode != modeBulkDownload || m.session == nil || m.session.User.Username != "replacement" {
+	m.torrentService = &bulkFileSelectionTestService{}
+	m = applySessionRefresh(t, m, authMsg{session: &models.AuthSession{User: models.User{Username: "replacement"}}})
+	if m.mode != modeMain || m.session == nil || m.session.User.Username != "replacement" {
 		t.Fatalf("historical queue rejection invalidated replacement session: mode=%s session=%+v", m.mode, m.session)
 	}
 	if outcome := m.bulk.Snapshot.Items[0].Outcome; outcome == nil || outcome.Kind != app.OutcomeFailed || !errors.Is(outcome.Err, auth.ErrNoValidCredentials) {

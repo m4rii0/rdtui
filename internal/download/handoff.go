@@ -14,14 +14,21 @@ import (
 
 const helperTimeout = 5 * time.Second
 
-// SystemDesktop keeps the consumer port context-free while binding production
-// helpers to the application root. Each call also has a finite independent cap.
 type SystemDesktop struct{ root context.Context }
 
 func NewSystemDesktop(root context.Context) *SystemDesktop { return &SystemDesktop{root: root} }
 
-func (d *SystemDesktop) CopyURL(value string) (bool, error) { return CopyURLContext(d.root, value) }
-func (d *SystemDesktop) OpenFile(path string) error         { return OpenFileContext(d.root, path) }
+func (d *SystemDesktop) CopyURL(ctx context.Context, value string) (bool, error) {
+	if err := d.root.Err(); err != nil {
+		return false, err
+	}
+	op, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(d.root, cancel)
+	defer stop()
+	return CopyURLContext(op, value)
+}
+func (d *SystemDesktop) OpenFile(path string) error { return OpenFileContext(d.root, path) }
 func (d *SystemDesktop) RevealInDirectory(path string) error {
 	return RevealInDirectoryContext(d.root, path)
 }
@@ -46,6 +53,7 @@ func CopyURLContext(parent context.Context, value string) (bool, error) {
 			[]string{"xsel", "--clipboard", "--input"},
 		)
 	}
+	var failures []error
 	for _, candidate := range commands {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -55,11 +63,12 @@ func CopyURLContext(parent context.Context, value string) (bool, error) {
 		if err := runHelper(ctx, cmd); err == nil {
 			return true, nil
 		} else if ctx.Err() != nil {
-			// Cancellation/timeout must not start another clipboard candidate.
 			return false, err
+		} else if !errors.Is(err, exec.ErrNotFound) {
+			failures = append(failures, fmt.Errorf("%s: %w", candidate[0], err))
 		}
 	}
-	return false, nil
+	return false, errors.Join(failures...)
 }
 
 func FilenameForURL(path string, fallback string) string {

@@ -52,6 +52,15 @@ type process interface {
 
 type processFactory func(string, []string) (process, error)
 
+// Startup failure and shutdown can race after Start succeeds. Both join the
+// same process interruption; neither can consume it before the process exists.
+type startedProcess struct {
+	process
+	stop func() error
+}
+
+func (p *startedProcess) Kill() error { return p.stop() }
+
 type Manager struct {
 	mu        sync.Mutex
 	startMu   sync.Mutex // Serializes process startup, never metadata access.
@@ -60,7 +69,6 @@ type Manager struct {
 	wg        sync.WaitGroup
 	closing   bool
 	done      chan struct{}
-	readyRPC  rpcClient
 	lost      bool
 	transfers map[string]*transfer
 
@@ -79,11 +87,28 @@ type Manager struct {
 }
 
 type transfer struct {
-	// Protected by Manager.mu, including publication of an AddURI result.
-	gid      string
-	adding   bool
+	adding bool         // Protected by Manager.mu during admission.
+	query  *statusQuery // Protected by Manager.mu; shared by the monitor and callers.
+
+	ctx       context.Context
+	req       models.ManagedDownloadRequest
+	dest      *download.Destination
+	cleanup   func()
+	gid       string
+	reaped    <-chan error
+	uncertain bool
+
+	// Concurrent observations can publish at most once and all see the same
+	// terminal result, including a local failure to claim the destination.
+	mu       sync.Mutex
 	finished chan struct{}
-	terminal bool
+	terminal *models.ManagedDownload
+}
+
+type statusQuery struct {
+	done     chan struct{}
+	download models.ManagedDownload
+	err      error
 }
 
 func NewManager(binaryPath string) *Manager {
@@ -112,7 +137,7 @@ func (m *Manager) StartDownload(ctx context.Context, req models.ManagedDownloadR
 	resultCh := make(chan result, 1)
 	startDone := make(chan struct{})
 	startCtx, cancelStart := context.WithCancel(ctx)
-	t := &transfer{finished: make(chan struct{})}
+	t := &transfer{ctx: ctx, req: req, finished: make(chan struct{})}
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
@@ -135,10 +160,7 @@ func (m *Manager) StartDownload(ctx context.Context, req models.ManagedDownloadR
 	m.wg.Go(func() {
 		// In particular, manager cancellation must interrupt a startup dial,
 		// which has no RPC connection available for Close yet.
-		m.watchTransfer(ctx, t, startDone)
-		if m.ctx.Err() != nil {
-			cancelStart()
-		}
+		m.watchTransfer(t, startDone, cancelStart)
 	})
 	m.mu.Unlock()
 	res := <-resultCh
@@ -149,7 +171,13 @@ func (m *Manager) startTransfer(ctx context.Context, req models.ManagedDownloadR
 	if err := m.ensureStarted(ctx); err != nil {
 		return models.ManagedDownload{}, err
 	}
-
+	path := filepath.Join(req.Dir, req.Filename)
+	dest, err := download.StageDestination(path, req.Replace)
+	if err != nil {
+		return models.ManagedDownload{}, fmt.Errorf("stage download: %w", err)
+	}
+	t.dest = dest
+	t.cleanup = sync.OnceFunc(func() { _ = dest.Cleanup() })
 	m.mu.Lock()
 	rpc := m.rpc
 	if m.closing {
@@ -161,17 +189,25 @@ func (m *Manager) startTransfer(ctx context.Context, req models.ManagedDownloadR
 		return models.ManagedDownload{}, err
 	}
 	t.adding = rpc != nil
+	t.reaped = m.waitDone
+	lost := m.lost
 	m.mu.Unlock()
 	if rpc == nil {
+		if lost {
+			return models.ManagedDownload{}, download.ErrBackendLost
+		}
 		return models.ManagedDownload{}, ErrNotRunning
 	}
 
-	gid, err := rpc.AddURI([]string{req.URL}, buildOptions(req))
+	gid, err := rpc.AddURI([]string{req.URL}, buildOptions(dest.Path()))
 	m.mu.Lock()
 	t.adding = false
 	t.gid = gid.GID
 	if gid.GID != "" {
 		m.transfers[gid.GID] = t
+		if !m.closing {
+			m.wg.Go(func() { m.monitorTransfer(t) })
+		}
 	}
 	m.mu.Unlock()
 	if gid.GID == "" {
@@ -179,148 +215,195 @@ func (m *Manager) startTransfer(ctx context.Context, req models.ManagedDownloadR
 			return models.ManagedDownload{}, fmt.Errorf("add download: %w", err)
 		}
 		// Once AddURI was attempted, a transport error cannot prove rejection.
-		m.closeAndInterrupt()
+		t.uncertain = true
+		m.beginShutdown()
 		return models.ManagedDownload{}, fmt.Errorf("%w: %v", download.ErrUncertainStart, err)
 	}
 
 	// Admission already succeeded. Observation failure must never lose its GID.
-	snapshot := models.ManagedDownload{GID: gid.GID, URL: req.URL, Filename: req.Filename,
-		Directory: req.Dir, FilePath: filepath.Join(req.Dir, req.Filename), Status: models.ManagedDownloadStatusWaiting}
-	if observed, err := m.DownloadStatus(ctx, gid.GID); err == nil {
-		observed.GID = gid.GID
-		observed.URL = req.URL
-		if observed.Filename == "" {
-			observed.Filename = req.Filename
-		}
-		if observed.Directory == "" {
-			observed.Directory = req.Dir
-		}
-		if observed.FilePath == "" {
-			observed.FilePath = snapshot.FilePath
-		}
-		snapshot = observed
-	}
-	return snapshot, nil
+	return models.ManagedDownload{GID: gid.GID, URL: req.URL, Filename: req.Filename,
+		Directory: req.Dir, FilePath: path, Status: models.ManagedDownloadStatusWaiting}, nil
 }
 
-func (m *Manager) watchTransfer(ctx context.Context, t *transfer, startDone <-chan struct{}) {
-	select {
-	case <-ctx.Done():
-	case <-m.ctx.Done():
-		return
-	case <-t.finished:
-		return
-	case <-startDone:
-		m.mu.Lock()
-		admitted := t.gid != ""
-		m.mu.Unlock()
-		if !admitted {
-			return
-		}
+// The backend owns publication even when the UI suspends or leaves the progress
+// view. An outstanding UI poll and this monitor share the same RPC observation.
+func (m *Manager) monitorTransfer(t *transfer) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
 		select {
-		case <-ctx.Done():
-		case <-m.ctx.Done():
-			return
+		case <-ticker.C:
+			d, err := m.DownloadStatus(t.ctx, t.gid)
+			if d.IsTerminal() || errors.Is(err, download.ErrBackendLost) || errors.Is(err, download.ErrClosed) {
+				return
+			}
 		case <-t.finished:
 			return
+		case <-t.reaped:
+			return
+		case <-m.ctx.Done():
+			return
+		case <-t.ctx.Done():
+			return
 		}
+	}
+}
+
+func (m *Manager) watchTransfer(t *transfer, startDone <-chan struct{}, cancelStart context.CancelFunc) {
+	select {
+	case <-t.ctx.Done():
+		m.mu.Lock()
+		if t.adding {
+			// Cancellation during an unacknowledged add is itself uncertain.
+			m.beginShutdownLocked()
+		}
+		m.mu.Unlock()
+	case <-m.ctx.Done():
+		cancelStart()
+	case <-startDone:
+	}
+	<-startDone
+	if t.cleanup == nil {
+		return
+	}
+	defer t.cleanup()
+	if t.gid == "" {
+		if t.uncertain {
+			<-t.reaped
+		}
+		return
+	}
+	select {
+	case <-t.finished:
+		return
+	case <-t.reaped:
+		return
+	case <-m.ctx.Done():
+		<-t.reaped
+		return
+	case <-t.ctx.Done():
+	}
+	// The coordinator releases a transfer context upon terminal observation.
+	// That cancellation does not request another removal or status RPC.
+	select {
+	case <-t.finished:
+		return
+	default:
 	}
 	m.mu.Lock()
-	gid, adding, rpc := t.gid, t.adding, m.rpc
-	closing := m.closing
+	rpc := m.rpc
 	m.mu.Unlock()
-	if closing {
-		return
-	}
-	if adding {
-		// Cancellation during an unacknowledged add is itself uncertain.
-		m.closeAndInterrupt()
-		return
-	}
-	if gid == "" {
-		// Startup honors ctx; the canceled admission check prevents a later add.
-		select {
-		case <-startDone:
-		case <-m.ctx.Done():
-		}
-		return
-	}
 	if rpc == nil {
+		<-t.reaped
 		return
-	} // The process watcher confirms backend loss.
-	removeErr := rpc.ForceRemove(gid)
+	}
+	removeErr := rpc.ForceRemove(t.gid)
 	for {
-		status, err := rpc.TellStatus(gid, statusKeys()...)
-		if err == nil && terminalStatus(mapStatus(status)) {
-			m.finishTransfer(gid)
+		status, err := rpc.TellStatus(t.gid, statusKeys()...)
+		if err == nil && t.observe(m.ctx, status).IsTerminal() {
 			return
 		}
 		if err != nil || removeErr != nil {
 			// A failed remove/confirmation cannot authorize an orphaned transfer.
-			m.closeAndInterrupt()
+			m.beginShutdown()
+			<-t.reaped
 			return
 		}
 		timer := time.NewTimer(time.Second)
 		select {
 		case <-m.ctx.Done():
 			timer.Stop()
+			<-t.reaped
 			return
 		case <-timer.C:
 		}
 	}
 }
 
-func terminalStatus(d models.ManagedDownload) bool {
-	return d.IsComplete() || d.IsError() || d.Status == models.ManagedDownloadStatus("removed")
-}
-
-func (m *Manager) finishTransfer(gid string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if t := m.transfers[gid]; t != nil && !t.terminal {
-		t.terminal = true
+func (t *transfer) observe(managerCtx context.Context, status arigo.Status) models.ManagedDownload {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.terminal != nil {
+		return *t.terminal
+	}
+	d := models.ManagedDownload{
+		GID: t.gid, URL: t.req.URL, Filename: t.req.Filename, Directory: t.req.Dir,
+		FilePath:        filepath.Join(t.req.Dir, t.req.Filename),
+		Status:          models.ManagedDownloadStatus(status.Status),
+		TotalLength:     int64(status.TotalLength),
+		CompletedLength: int64(status.CompletedLength),
+		DownloadSpeed:   int64(status.DownloadSpeed),
+		Connections:     int(status.Connections),
+		ErrorMessage:    status.ErrorMessage,
+	}
+	if d.IsComplete() {
+		if managerCtx.Err() != nil || t.ctx.Err() != nil {
+			d.Status = models.ManagedDownloadStatusRemoved
+		} else if err := t.dest.Publish(t.ctx); err != nil {
+			d.Status, d.ErrorMessage = models.ManagedDownloadStatusError, err.Error()
+		}
+	}
+	if d.IsTerminal() {
+		t.cleanup()
+		t.terminal = new(d)
 		close(t.finished)
 	}
+	return d
 }
 
 func (m *Manager) DownloadStatus(ctx context.Context, gid string) (models.ManagedDownload, error) {
 	if err := ctx.Err(); err != nil {
 		return models.ManagedDownload{}, err
 	}
-	type result struct {
-		download models.ManagedDownload
-		err      error
-	}
-	results := make(chan result, 1)
 	m.mu.Lock()
-	rpc := m.rpc
-	lastExit := m.lastExit
-	lost := m.lost
-	if rpc == nil {
-		m.mu.Unlock()
-		if lost {
-			return models.ManagedDownload{}, fmt.Errorf("%w: %w: %v", download.ErrBackendLost, ErrProcessExited, lastExit)
-		}
-		return models.ManagedDownload{}, ErrNotRunning
-	}
 	if m.closing {
 		m.mu.Unlock()
 		return models.ManagedDownload{}, download.ErrClosed
 	}
-	m.wg.Go(func() {
-		status, err := rpc.TellStatus(gid, statusKeys()...)
-		d := mapStatus(status)
-		if err != nil {
-			err = fmt.Errorf("fetch download status: %w", err)
-		} else if terminalStatus(d) {
-			m.finishTransfer(gid)
+	t := m.transfers[gid]
+	if t != nil {
+		select {
+		case <-t.finished:
+			m.mu.Unlock()
+			return *t.terminal, nil
+		default:
 		}
-		results <- result{d, err}
-	})
+	}
+	if m.lost {
+		err := fmt.Errorf("%w: %w: %v", download.ErrBackendLost, ErrProcessExited, m.lastExit)
+		m.mu.Unlock()
+		return models.ManagedDownload{}, err
+	}
+	rpc := m.rpc
+	if rpc == nil {
+		m.mu.Unlock()
+		return models.ManagedDownload{}, ErrNotRunning
+	}
+	if t == nil {
+		m.mu.Unlock()
+		return models.ManagedDownload{}, fmt.Errorf("download not found: %s", gid)
+	}
+	query := t.query
+	if query == nil {
+		query = &statusQuery{done: make(chan struct{})}
+		t.query = query
+		m.wg.Go(func() {
+			status, err := rpc.TellStatus(gid, statusKeys()...)
+			if err != nil {
+				query.err = fmt.Errorf("fetch download status: %w", err)
+			} else {
+				query.download = t.observe(m.ctx, status)
+			}
+			m.mu.Lock()
+			t.query = nil
+			close(query.done)
+			m.mu.Unlock()
+		})
+	}
 	m.mu.Unlock()
 	select {
-	case res := <-results:
-		return res.download, res.err
+	case <-query.done:
+		return query.download, query.err
 	case <-ctx.Done():
 		return models.ManagedDownload{}, ctx.Err()
 	case <-m.ctx.Done():
@@ -341,7 +424,6 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	case <-m.done:
 		return nil
 	case <-ctx.Done():
-		m.interrupt()
 		return ctx.Err()
 	}
 }
@@ -353,7 +435,7 @@ func (m *Manager) beginShutdownLocked() {
 	}
 	m.closing = true
 	m.cancel()
-	rpc, ready, proc, waitDone := m.rpc, m.readyRPC, m.process, m.waitDone
+	rpc, proc, waitDone := m.rpc, m.process, m.waitDone
 	m.wg.Go(func() {
 		// This process is exclusively owned by the application. A graceful RPC
 		// races transport interruption and can itself block, so stop the process
@@ -361,12 +443,9 @@ func (m *Manager) beginShutdownLocked() {
 		if proc != nil {
 			_ = proc.Kill()
 		}
-		// Closing the transport interrupts add/status/readiness/removal RPCs.
+		// Closing the transport interrupts add/status/removal RPCs.
 		if rpc != nil {
 			_ = rpc.Close()
-		}
-		if ready != nil {
-			_ = ready.Close()
 		}
 		if waitDone != nil {
 			<-waitDone
@@ -375,27 +454,10 @@ func (m *Manager) beginShutdownLocked() {
 	go func() { m.wg.Wait(); close(m.done) }()
 }
 
-func (m *Manager) closeAndInterrupt() {
+func (m *Manager) beginShutdown() {
 	m.mu.Lock()
 	m.beginShutdownLocked()
 	m.mu.Unlock()
-	m.interrupt()
-}
-
-func (m *Manager) interrupt() {
-	m.mu.Lock()
-	rpc, ready, proc := m.rpc, m.readyRPC, m.process
-	m.mu.Unlock()
-	// Backend termination must not depend on any transport cleanup succeeding.
-	if proc != nil {
-		_ = proc.Kill()
-	}
-	if rpc != nil {
-		_ = rpc.Close()
-	}
-	if ready != nil {
-		_ = ready.Close()
-	}
 }
 
 func (m *Manager) ensureStarted(ctx context.Context) error {
@@ -457,30 +519,29 @@ func (m *Manager) startOnce(ctx context.Context, binaryPath string) error {
 	if err != nil {
 		return fmt.Errorf("build aria2 process: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.ctx.Err() != nil {
+		return download.ErrClosed
+	}
+	if err := proc.Start(); err != nil {
+		return fmt.Errorf("start aria2c: %w", err)
+	}
+	proc = &startedProcess{process: proc, stop: sync.OnceValue(proc.Kill)}
 	waitDone := make(chan error, 1)
-	started := make(chan error, 1)
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
+		_ = proc.Kill()
+		_ = proc.Wait()
 		return download.ErrClosed
 	}
 	m.process = proc
 	m.waitDone = waitDone
 	m.lastExit = nil
-	m.wg.Go(func() {
-		if err := <-started; err != nil {
-			waitDone <- err
-			close(waitDone)
-			return
-		}
-		m.watchProcess(proc, waitDone)
-	})
+	m.wg.Go(func() { m.watchProcess(proc, waitDone) })
 	m.mu.Unlock()
-	startErr := proc.Start()
-	started <- startErr
-	if startErr != nil {
-		return fmt.Errorf("start aria2c: %w", startErr)
-	}
 	if ctx.Err() != nil || m.ctx.Err() != nil {
 		_ = proc.Kill()
 		<-waitDone
@@ -518,8 +579,12 @@ func (m *Manager) watchProcess(proc process, waitDone chan error) {
 	m.mu.Lock()
 	if m.process == proc {
 		rpc = m.rpc
-		if rpc != nil {
+		if rpc != nil && !m.closing {
 			m.lost = true
+		}
+		if m.closing {
+			// Shutdown captured the connection and owns its interruption.
+			rpc = nil
 		}
 		m.rpc = nil
 		m.process = nil
@@ -551,14 +616,14 @@ func (m *Manager) waitForReady(ctx context.Context, wsURL string, secret string,
 				_ = client.Close()
 				return nil, download.ErrClosed
 			}
-			m.readyRPC = client
+			closeClient := sync.OnceValue(client.Close)
 			m.wg.Go(func() {
 				defer close(watcherDone)
 				select {
 				case <-ctx.Done():
-					_ = client.Close()
+					_ = closeClient()
 				case <-m.ctx.Done():
-					_ = client.Close()
+					_ = closeClient()
 				case <-checked:
 				}
 			})
@@ -566,13 +631,10 @@ func (m *Manager) waitForReady(ctx context.Context, wsURL string, secret string,
 			_, versionErr := client.GetVersion()
 			close(checked)
 			<-watcherDone
-			m.mu.Lock()
-			m.readyRPC = nil
-			m.mu.Unlock()
 			if versionErr == nil && ctx.Err() == nil && m.ctx.Err() == nil {
 				return client, nil
 			}
-			_ = client.Close()
+			_ = closeClient()
 		}
 
 		select {
@@ -597,17 +659,18 @@ func buildCommandArgs(port int, secret string) []string {
 		fmt.Sprintf("--rpc-listen-port=%d", port),
 		"--rpc-secret=" + secret,
 		"--no-conf=true",
+		"--follow-torrent=false",
+		"--follow-metalink=false",
 		"--quiet=true",
 		"--download-result=hide",
 		"--console-log-level=error",
 	}
 }
 
-func buildOptions(req models.ManagedDownloadRequest) *arigo.Options {
+func buildOptions(staged string) *arigo.Options {
 	return &arigo.Options{
-		Dir:                    req.Dir,
-		Out:                    req.Filename,
-		Continue:               true,
+		Dir:                    filepath.Dir(staged),
+		Out:                    filepath.Base(staged),
 		MaxConnectionPerServer: 16,
 		Split:                  16,
 		MinSplitSize:           "1M",
@@ -623,35 +686,7 @@ func statusKeys() []string {
 		"downloadSpeed",
 		"connections",
 		"errorMessage",
-		"dir",
-		"files",
 	}
-}
-
-func mapStatus(status arigo.Status) models.ManagedDownload {
-	download := models.ManagedDownload{
-		GID:             status.GID,
-		Status:          models.ManagedDownloadStatus(string(status.Status)),
-		TotalLength:     int64(status.TotalLength),
-		CompletedLength: int64(status.CompletedLength),
-		DownloadSpeed:   int64(status.DownloadSpeed),
-		Connections:     int(status.Connections),
-		ErrorMessage:    status.ErrorMessage,
-		Directory:       status.Dir,
-	}
-	if len(status.Files) == 0 {
-		return download
-	}
-
-	file := status.Files[0]
-	download.FilePath = file.Path
-	if download.Directory == "" && file.Path != "" {
-		download.Directory = filepath.Dir(file.Path)
-	}
-	if file.Path != "" {
-		download.Filename = filepath.Base(file.Path)
-	}
-	return download
 }
 
 func websocketURL(port int) string {
@@ -748,7 +783,6 @@ func (s *websocketStream) Close() error { return s.conn.Close() }
 
 type execProcess struct {
 	cmd *exec.Cmd
-	mu  sync.Mutex // Protects Process publication by Start against an early Kill.
 }
 
 func newExecProcess(binaryPath string, args []string) (process, error) {
@@ -759,8 +793,6 @@ func newExecProcess(binaryPath string, args []string) (process, error) {
 }
 
 func (p *execProcess) Start() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	return p.cmd.Start()
 }
 
@@ -769,11 +801,6 @@ func (p *execProcess) Wait() error {
 }
 
 func (p *execProcess) Kill() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cmd.Process == nil {
-		return nil
-	}
 	return p.cmd.Process.Kill()
 }
 

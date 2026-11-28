@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/internal/auth"
 	"github.com/m4rii0/rdtui/internal/config"
@@ -137,18 +138,9 @@ func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, _ := m.Update(authMsg{session: replacement})
-	m = updated.(Model)
-	updated, _ = m.handleDownloadAction()
-	m = updated.(Model)
-	updated, poll := m.handleShortcutAction(actionRefresh)
-	m = updated.(Model)
-	if poll == nil {
-		t.Fatal("no queue poll after login")
-	}
-	updated, _ = m.Update(poll())
-	m = updated.(Model)
-	if m.mode != modeBulkDownload || m.session == nil || a.Auth.Snapshot().Method != models.AuthMethodToken {
+	m.torrentService = &bulkFileSelectionTestService{}
+	m = applySessionRefresh(t, m, authMsg{session: replacement})
+	if m.mode != modeMain || !m.bulk.isFinished() || m.session == nil || a.Auth.Snapshot().Method != models.AuthMethodToken {
 		t.Fatal("unseen historical rejection invalidated replacement session")
 	}
 	if outcome := m.bulk.Snapshot.Items[1].Outcome; outcome == nil || !errors.Is(outcome.Err, oldErr) {
@@ -169,4 +161,24 @@ func TestUnseenOldQueueRejectionUsesAuthoritativeAuthState(t *testing.T) {
 	if m.mode != modeAuthChoice || m.session != nil {
 		t.Fatal("real replacement-session rejection suppressed")
 	}
+}
+
+// Deliver both immediate reads triggered by login, leaving future polling ticks
+// and detail requests for the event loop.
+func applySessionRefresh(t *testing.T, m Model, login tea.Msg) Model {
+	t.Helper()
+	updated, cmd := m.Update(login)
+	m = updated.(Model)
+	if cmd == nil {
+		t.Fatal("login did not refresh")
+	}
+	batch, ok := cmd().(tea.BatchMsg)
+	if !ok || len(batch) != 2 {
+		t.Fatal("expected a list refresh and active work observation")
+	}
+	for _, read := range batch {
+		updated, _ = m.Update(read())
+		m = updated.(Model)
+	}
+	return m
 }

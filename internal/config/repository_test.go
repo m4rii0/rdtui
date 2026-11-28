@@ -115,32 +115,20 @@ func TestConcurrentPreferenceUpdatesPreserveBothChanges(t *testing.T) {
 		})
 	}()
 	<-store.entered
-	// Mutex waits are not durably blocked in testing/synctest. Probe the actual
-	// admission lock while the first save is gated, rather than merely observing
-	// a goroutine before Update. If serialization is removed, force the second
-	// commit to finish first, making the lost update deterministic too.
-	admission := make(chan bool)
+	secondStarted := make(chan struct{})
 	go func() {
-		unserialized := repo.mu.TryLock()
-		if unserialized {
-			repo.mu.Unlock()
-		}
-		admission <- unserialized
+		close(secondStarted)
 		secondDone <- repo.Update(func(prefs *Config) error {
+			if prefs.Aria2BinaryPath != "/changed/aria2c" {
+				return errors.New("second change did not see the first commit")
+			}
 			prefs.DefaultDownloadDir = "/changed/downloads"
 			return nil
 		})
 	}()
-	unserialized := <-admission
-	var secondErr error
-	if unserialized {
-		secondErr = <-secondDone
-	}
+	<-secondStarted
 	close(store.release)
-	firstErr := <-firstDone
-	if !unserialized {
-		secondErr = <-secondDone
-	}
+	firstErr, secondErr := <-firstDone, <-secondDone
 	if firstErr != nil || secondErr != nil {
 		t.Fatalf("updates failed: %v, %v", firstErr, secondErr)
 	}
@@ -277,5 +265,16 @@ func TestRepositoryRejectsUnreadablePreferences(t *testing.T) {
 	}
 	if _, err := NewRepository(store, Overrides{}, t.TempDir()); err == nil {
 		t.Fatal("malformed preferences accepted")
+	}
+}
+
+func TestResolveValidatesEffectiveEndpoints(t *testing.T) {
+	for _, endpoint := range []string{"/relative", "ftp://example.test", "http://", "https://user:secret@example.test", "https://example.test?q=x", "https://example.test/#fragment", "https://example.test/#"} {
+		if _, err := Resolve(Config{}, Overrides{OAuthBaseURL: endpoint}, t.TempDir()); err == nil {
+			t.Errorf("accepted invalid OAuth base URL: %s", endpoint)
+		}
+	}
+	if _, err := Resolve(Config{APIBaseURL: "invalid"}, Overrides{APIBaseURL: "http://127.0.0.1:8080/rest"}, t.TempDir()); err != nil {
+		t.Fatalf("valid effective API endpoint: %v", err)
 	}
 }

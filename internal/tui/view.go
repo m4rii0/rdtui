@@ -274,7 +274,7 @@ func renderTorrentList(m Model, width, height int) string {
 	columns := tableColumns(colWidth, showScrollbar)
 	header := markPadding + renderTableHeader(columns, m.sortColumn, m.sortAscending, colWidth)
 	headerDiv := dividerLine(width)
-	start, end := torrentListWindow(len(vis), m.selectedIdx, bodyHeight)
+	start, end := listWindow(len(vis), m.selectedIdx, bodyHeight)
 	thumbTop, thumbSize := scrollbarThumb(len(vis), bodyHeight, start)
 
 	var bodyLines []string
@@ -370,27 +370,6 @@ func renderHeaderLine(header string, m Model, width int) string {
 		gap = 2
 	}
 	return left + strings.Repeat(" ", gap) + working
-}
-
-func listFooter(m Model) string {
-	footer := renderShortcutFooter(m.renderShortcutDefs(), m)
-	if m.mode == modeMain && m.batchMode {
-		footer += footerSepStyle.Render("  ──  ") + warnStyle.Render(fmt.Sprintf("marked: %d", len(m.batchSelected)))
-	}
-	return footer
-}
-
-func detailFooter() string {
-	m := Model{mode: modeDetail, detail: &models.TorrentInfo{Status: "downloaded"}}
-	return renderShortcutFooter(m.renderShortcutDefs(), m)
-}
-
-func downloadFooter(download *models.ManagedDownload, canDeleteTorrent bool) string {
-	m := Model{mode: modeDownload, download: download}
-	if canDeleteTorrent {
-		m.downloadTorrentID = "torrent"
-	}
-	return renderShortcutFooter(m.renderShortcutDefs(), m)
 }
 
 func managedDownloadStatusLabel(status models.ManagedDownloadStatus) string {
@@ -524,18 +503,11 @@ func formatDuration(value time.Duration) string {
 	return fmt.Sprintf("%ds", seconds)
 }
 
-func torrentListWindow(total, selected, visible int) (int, int) {
+func listWindow(total, selected, visible int) (int, int) {
 	if visible <= 0 || total <= visible {
 		return 0, total
 	}
-	start := selected - visible/2
-	if start < 0 {
-		start = 0
-	}
-	maxStart := total - visible
-	if start > maxStart {
-		start = maxStart
-	}
+	start := max(0, min(selected-visible/2, total-visible))
 	return start, start + visible
 }
 

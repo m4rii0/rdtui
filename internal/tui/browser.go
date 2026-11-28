@@ -20,8 +20,13 @@ type browserEntry struct {
 	FileSize int64
 }
 
+type browserReadRequest struct {
+	dir        string
+	showHidden bool
+}
+
 type browserReadDirMsg struct {
-	dir     string
+	request *browserReadRequest
 	entries []browserEntry
 	err     error
 }
@@ -40,6 +45,8 @@ type fileBrowserState struct {
 	VisualMode   bool
 	VisualAnchor int
 	navStack     []navFrame
+	request      *browserReadRequest
+	observation  browserReadDirMsg
 
 	pathInput       textinput.Model
 	EditingPath     bool
@@ -64,21 +71,37 @@ func newFileBrowser(startDir string) fileBrowserState {
 }
 
 func (b *fileBrowserState) readDirCmd() tea.Cmd {
-	dir := b.CurrentDir
-	showHidden := b.ShowHidden
+	return b.requestDirectory(b.CurrentDir)
+}
+
+func (b *fileBrowserState) showEditedDirectory() tea.Cmd {
+	if !b.requestMatches(b.CurrentDir) {
+		return b.readDirCmd()
+	}
+	if b.observation.request != nil {
+		b.handleReadDir(b.observation)
+	}
+	return nil
+}
+
+func (b *fileBrowserState) requestMatches(dir string) bool {
+	return b.request != nil && b.request.dir == dir && b.request.showHidden == b.ShowHidden
+}
+
+func (b *fileBrowserState) requestDirectory(dir string) tea.Cmd {
+	request := &browserReadRequest{dir: dir, showHidden: b.ShowHidden}
+	b.request = request
+	b.observation = browserReadDirMsg{}
+	b.editCompletions = nil
 	return func() tea.Msg {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return browserReadDirMsg{dir: dir, err: err}
+			return browserReadDirMsg{request: request, err: err}
 		}
 		var result []browserEntry
-		parent := filepath.Dir(dir)
-		if parent != dir {
-			result = append(result, browserEntry{Name: "..", Path: parent, IsDir: true})
-		}
 		for _, entry := range entries {
 			name := entry.Name()
-			if !showHidden && strings.HasPrefix(name, ".") {
+			if !request.showHidden && strings.HasPrefix(name, ".") {
 				continue
 			}
 			info, err := entry.Info()
@@ -88,14 +111,8 @@ func (b *fileBrowserState) readDirCmd() tea.Cmd {
 			isDir := entry.IsDir()
 			isTorrent := strings.EqualFold(filepath.Ext(name), ".torrent")
 			if info.Mode()&os.ModeSymlink != 0 {
-				symPath := filepath.Join(dir, name)
-				resolved, err := filepath.EvalSymlinks(symPath)
-				if err == nil {
-					resolvedInfo, err := os.Stat(resolved)
-					if err == nil && resolvedInfo.IsDir() {
-						isDir = true
-					}
-				}
+				target, err := os.Stat(filepath.Join(dir, name))
+				isDir = err == nil && target.IsDir()
 			}
 			if isDir || isTorrent {
 				var size int64
@@ -111,12 +128,6 @@ func (b *fileBrowserState) readDirCmd() tea.Cmd {
 			}
 		}
 		slices.SortStableFunc(result, func(a, b browserEntry) int {
-			if a.Name == ".." && b.Name != ".." {
-				return -1
-			}
-			if b.Name == ".." && a.Name != ".." {
-				return 1
-			}
 			if a.IsDir != b.IsDir {
 				if a.IsDir {
 					return -1
@@ -125,7 +136,7 @@ func (b *fileBrowserState) readDirCmd() tea.Cmd {
 			}
 			return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		})
-		return browserReadDirMsg{dir: dir, entries: result}
+		return browserReadDirMsg{request: request, entries: result}
 	}
 }
 
@@ -138,7 +149,15 @@ func (b *fileBrowserState) setDirectory(dir string) {
 }
 
 func (b *fileBrowserState) handleReadDir(msg browserReadDirMsg) {
-	if msg.dir != b.CurrentDir {
+	if msg.request == nil || msg.request != b.request {
+		return
+	}
+	b.observation = msg
+	if b.EditingPath {
+		_, prefix := filepath.Split(b.pathInput.Value())
+		b.filterCompletions(prefix)
+	}
+	if msg.request.dir != b.CurrentDir {
 		return
 	}
 	if msg.err != nil {
@@ -149,6 +168,9 @@ func (b *fileBrowserState) handleReadDir(msg browserReadDirMsg) {
 	}
 	b.Err = ""
 	b.Entries = msg.entries
+	if parent := filepath.Dir(b.CurrentDir); parent != b.CurrentDir {
+		b.Entries = append([]browserEntry{{Name: "..", Path: parent, IsDir: true}}, msg.entries...)
+	}
 	if b.Cursor >= len(b.Entries) {
 		b.Cursor = max(0, len(b.Entries)-1)
 	}
@@ -339,12 +361,12 @@ func (b *fileBrowserState) selectedPaths() []string {
 	return out
 }
 
-func (b *fileBrowserState) startEditing() {
+func (b *fileBrowserState) startEditing() tea.Cmd {
 	b.pathInput.SetValue(b.CurrentDir + string(os.PathSeparator))
 	b.EditingPath = true
 	b.editCursor = 0
-	b.updateCompletions()
 	b.pathInput.Focus()
+	return b.updateCompletions()
 }
 
 func (b *fileBrowserState) stopEditing() {
@@ -354,79 +376,57 @@ func (b *fileBrowserState) stopEditing() {
 	b.editCursor = 0
 }
 
-func (b *fileBrowserState) updateCompletions() {
-	raw := b.pathInput.Value()
-	dirPart, prefix := splitPathInput(raw)
-	if dirPart == "" {
-		dirPart = "."
+func (b *fileBrowserState) updatePathInput(msg tea.Msg) tea.Cmd {
+	before := b.pathInput.Value()
+	var cmd tea.Cmd
+	b.pathInput, cmd = b.pathInput.Update(msg)
+	if b.pathInput.Value() == before {
+		return cmd
 	}
+	return tea.Batch(cmd, b.updateCompletions())
+}
+
+func (b *fileBrowserState) updateCompletions() tea.Cmd {
+	dirPart, prefix := filepath.Split(b.pathInput.Value())
 	abs, err := filepath.Abs(dirPart)
 	if err != nil {
+		b.request = nil
 		b.editCompletions = nil
-		return
+		return nil
 	}
-	entries, err := os.ReadDir(abs)
-	if err != nil {
-		b.editCompletions = nil
-		return
+	if !b.requestMatches(abs) {
+		b.editCursor = 0
+		return b.requestDirectory(abs)
 	}
+	b.filterCompletions(prefix)
+	return nil
+}
+
+func (b *fileBrowserState) filterCompletions(prefix string) {
 	b.editCompletions = nil
-	for _, entry := range entries {
-		name := entry.Name()
-		if !b.ShowHidden && strings.HasPrefix(name, ".") {
-			continue
+	prefix = strings.ToLower(prefix)
+	for _, entry := range b.observation.entries {
+		if strings.HasPrefix(strings.ToLower(entry.Name), prefix) {
+			b.editCompletions = append(b.editCompletions, entry)
 		}
-		if prefix != "" && !strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)) {
-			continue
-		}
-		isDir := entry.IsDir()
-		isTorrent := strings.EqualFold(filepath.Ext(name), ".torrent")
-		if !isDir && !isTorrent {
-			continue
-		}
-		var size int64
-		if isTorrent {
-			if info, err := entry.Info(); err == nil {
-				size = info.Size()
-			}
-		}
-		b.editCompletions = append(b.editCompletions, browserEntry{
-			Name:     name,
-			Path:     filepath.Join(abs, name),
-			IsDir:    isDir,
-			FileSize: size,
-		})
 	}
-	slices.SortStableFunc(b.editCompletions, func(a, b browserEntry) int {
-		if a.IsDir != b.IsDir {
-			if a.IsDir {
-				return -1
-			}
-			return 1
-		}
-		return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
-	})
 	if b.editCursor >= len(b.editCompletions) {
 		b.editCursor = max(0, len(b.editCompletions)-1)
 	}
 }
 
-func (b *fileBrowserState) tabComplete() {
+func (b *fileBrowserState) tabComplete() tea.Cmd {
 	if len(b.editCompletions) == 0 {
-		return
+		return nil
 	}
-	raw := b.pathInput.Value()
-	dirPart, _ := splitPathInput(raw)
-	if dirPart == "" {
-		dirPart = "."
-	}
+	dirPart, _ := filepath.Split(b.pathInput.Value())
 
 	highlighted := b.editCompletions[b.editCursor]
 	suffix := highlighted.Name
 	if highlighted.IsDir {
 		suffix += string(os.PathSeparator)
 	}
-	newVal := dirPart + string(os.PathSeparator) + suffix
+	newVal := dirPart + suffix
 	b.pathInput.SetValue(newVal)
 	b.pathInput.CursorEnd()
 
@@ -434,7 +434,7 @@ func (b *fileBrowserState) tabComplete() {
 	if b.editCursor >= len(b.editCompletions) {
 		b.editCursor = 0
 	}
-	b.updateCompletions()
+	return b.updateCompletions()
 }
 
 func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
@@ -449,16 +449,15 @@ func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
 				b.VisualMode = false
 				b.pathInput.SetValue(highlighted.Path + string(os.PathSeparator))
 				b.pathInput.CursorEnd()
-				b.updateCompletions()
 				b.editCursor = 0
-				return b.readDirCmd(), true, "", ""
+				return b.showEditedDirectory(), true, "", ""
 			}
 			if strings.EqualFold(filepath.Ext(highlighted.Path), ".torrent") {
 				b.Selected[highlighted.Path] = struct{}{}
 				parentDir := filepath.Dir(highlighted.Path)
 				b.setDirectory(parentDir)
 				b.stopEditing()
-				return b.readDirCmd(), false, highlighted.Path, ""
+				return b.showEditedDirectory(), false, highlighted.Path, ""
 			}
 		}
 	}
@@ -481,16 +480,15 @@ func (b *fileBrowserState) confirmPath() (tea.Cmd, bool, string, string) {
 		b.VisualMode = false
 		b.pathInput.SetValue(abs + string(os.PathSeparator))
 		b.pathInput.CursorEnd()
-		b.updateCompletions()
 		b.editCursor = 0
-		return b.readDirCmd(), true, "", ""
+		return b.showEditedDirectory(), true, "", ""
 	}
 	if strings.EqualFold(filepath.Ext(abs), ".torrent") {
 		b.Selected[abs] = struct{}{}
 		parentDir := filepath.Dir(abs)
 		b.setDirectory(parentDir)
 		b.stopEditing()
-		return b.readDirCmd(), false, abs, ""
+		return b.showEditedDirectory(), false, abs, ""
 	}
 	return nil, false, "", "not a .torrent file or directory"
 }
@@ -506,14 +504,6 @@ func (b *fileBrowserState) moveEditCursor(delta int) {
 	if b.editCursor >= len(b.editCompletions) {
 		b.editCursor = len(b.editCompletions) - 1
 	}
-}
-
-func splitPathInput(raw string) (dir, prefix string) {
-	dir, prefix, found := strings.CutLast(raw, string(os.PathSeparator))
-	if !found {
-		return ".", raw
-	}
-	return dir, prefix
 }
 
 func (b fileBrowserState) view(width, height int) string {
@@ -537,21 +527,7 @@ func (b fileBrowserState) view(width, height int) string {
 		lines = append(lines, padLines(listH-1, "")...)
 	} else {
 		lines = append(lines, "")
-		start, end := 0, len(b.Entries)
-		if len(b.Entries) > listH {
-			start = b.Cursor - listH/2
-			if start < 0 {
-				start = 0
-			}
-			end = start + listH
-			if end > len(b.Entries) {
-				end = len(b.Entries)
-				start = end - listH
-				if start < 0 {
-					start = 0
-				}
-			}
-		}
+		start, end := listWindow(len(b.Entries), b.Cursor, listH)
 		thumbTop, thumbSize := scrollbarThumb(len(b.Entries), listH, start)
 		for i := range listH {
 			idx := start + i
@@ -623,21 +599,7 @@ func (b fileBrowserState) viewEditing(width, height int) string {
 			lines = append(lines, "")
 		}
 	} else {
-		start, end := 0, len(entries)
-		if len(entries) > listH {
-			start = b.editCursor - listH/2
-			if start < 0 {
-				start = 0
-			}
-			end = start + listH
-			if end > len(entries) {
-				end = len(entries)
-				start = end - listH
-				if start < 0 {
-					start = 0
-				}
-			}
-		}
+		start, end := listWindow(len(entries), b.editCursor, listH)
 		thumbTop, thumbSize := scrollbarThumb(len(entries), listH, start)
 		for i := range listH {
 			idx := start + i

@@ -26,8 +26,8 @@ func TestQuitOwnsModalDuringQueueOverwrite(t *testing.T) {
 		if m.mode != modeQuitConfirm {
 			t.Fatalf("queue stole quit modal before answer %d: %s", answer, m.mode)
 		}
-		if m.pendingDownload == nil || m.pendingDownload.ResumeMode != modeMain {
-			t.Fatal("overwrite return context corrupted")
+		if m.pendingDownload == nil || m.quitReturnMode != modeMain {
+			t.Fatal("quit return context corrupted")
 		}
 		key := tea.KeyPressMsg{Code: answer}
 		if answer == 'y' || answer == 'n' {

@@ -31,10 +31,19 @@ func TestUXResizeAndNavigationPreservesWork(t *testing.T) {
 			t.Fatalf("resize overflow %v: %dx%d", size, lipgloss.Width(view), lipgloss.Height(view))
 		}
 		m, _ = uxRune(m, 'a')
+		if m.mode != modeBulkDownload {
+			t.Fatalf("activity opened %s, want queue", m.mode)
+		}
 		m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
 		m, _ = uxRune(m, 'o')
+		if m.mode != modeSort {
+			t.Fatalf("order opened %s, want sort dialog", m.mode)
+		}
 		m, _ = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEscape})
 		m, _ = uxRune(m, 'q')
+		if m.mode != modeQuitConfirm {
+			t.Fatalf("quit opened %s, want confirmation", m.mode)
+		}
 		m, _ = uxRune(m, 'n')
 		if m.mode != modeMain || m.selectedTorrentID() != "b" || !m.filterApplied || !m.batchSelected["b"] || m.downloadRef != ref || m.bulk.QueueID != 7 || m.runtime.Context().Err() != nil {
 			t.Fatalf("navigation damaged state after resize %v", size)

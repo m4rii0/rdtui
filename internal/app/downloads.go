@@ -97,6 +97,10 @@ func NewDownloadCoordinator(parent context.Context, backend download.Backend, di
 }
 
 func (c *DownloadCoordinator) Start(ctx context.Context, url, filename string) (DownloadStart, error) {
+	return c.StartPrepared(ctx, PreparedDownload{URL: url, Filename: filename}, false)
+}
+
+func (c *DownloadCoordinator) StartPrepared(ctx context.Context, prepared PreparedDownload, replace bool) (DownloadStart, error) {
 	if err := ctx.Err(); err != nil {
 		return DownloadStart{}, err
 	}
@@ -113,17 +117,17 @@ func (c *DownloadCoordinator) Start(ctx context.Context, url, filename string) (
 		// without another wait; polling owns recovery from query errors.
 		_, _ = c.Status(ctx, unobserved)
 	}
-	return c.startDownload(ctx, QueueLease{}, url, filename)
+	return c.startDownload(ctx, QueueLease{}, prepared, replace)
 }
 
 func (c *DownloadCoordinator) StartQueued(ctx context.Context, lease QueueLease, url, filename string) (DownloadStart, error) {
 	if lease.ID == 0 {
 		return DownloadStart{}, ErrStaleQueue
 	}
-	return c.startDownload(ctx, lease, url, filename)
+	return c.startDownload(ctx, lease, PreparedDownload{URL: url, Filename: filename}, false)
 }
 
-func (c *DownloadCoordinator) startDownload(ctx context.Context, lease QueueLease, url, filename string) (DownloadStart, error) {
+func (c *DownloadCoordinator) startDownload(ctx context.Context, lease QueueLease, prepared PreparedDownload, replace bool) (DownloadStart, error) {
 	if err := ctx.Err(); err != nil {
 		return DownloadStart{}, err
 	}
@@ -153,12 +157,16 @@ func (c *DownloadCoordinator) startDownload(ctx context.Context, lease QueueLeas
 			c.mu.Unlock()
 			return DownloadStart{}, ErrQueueActive
 		}
+		if replace && prepared.Path == "" {
+			c.mu.Unlock()
+			return DownloadStart{}, errors.New("replacement requires a prepared destination path")
+		}
 		c.generation++
 		transferCtx, cancel := context.WithCancel(c.ctx)
 		reservation = &startReservation{generation: c.generation, done: make(chan struct{}), owner: lease.ID, cancel: cancel}
 		c.start = reservation
 		reused = false
-		request := models.ManagedDownloadRequest{URL: url, Dir: c.dir, Filename: downloadFilename(url, filename)}
+		request := prepared.request(c.dir, replace)
 		c.wg.Go(func() { c.runStart(transferCtx, cancel, reservation, request) })
 	}
 	c.mu.Unlock()

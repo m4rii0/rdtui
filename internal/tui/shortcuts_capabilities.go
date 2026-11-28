@@ -75,7 +75,7 @@ func (m Model) canOpenManagedDownloadFile() bool {
 }
 
 func (m Model) canDeleteManagedDownloadTorrent() bool {
-	return m.download != nil && m.download.IsComplete() && m.downloadTorrentID != ""
+	return m.download != nil && m.download.IsComplete() && m.downloadRef.GID != "" && m.downloadTorrentID != ""
 }
 
 func (m Model) canBulkDownloadSelection() bool {

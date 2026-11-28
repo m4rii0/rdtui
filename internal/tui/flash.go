@@ -18,26 +18,25 @@ const (
 type flashState struct {
 	message string
 	level   flashLevel
-	setAt   time.Time
+	id      flashTimeoutMsg
 }
 
-type flashTimeoutMsg time.Time
+type flashTimeoutMsg uint64
 
 const flashDuration = 3 * time.Second
 
 func (m *Model) setFlash(level flashLevel, msg string) tea.Cmd {
+	id := m.flash.id + 1
 	m.flash = flashState{
 		message: msg,
 		level:   level,
-		setAt:   time.Now(),
+		id:      id,
 	}
-	return tea.Tick(flashDuration, func(t time.Time) tea.Msg {
-		return flashTimeoutMsg(t)
-	})
+	return tea.Tick(flashDuration, func(time.Time) tea.Msg { return id })
 }
 
 func (m *Model) clearFlash() {
-	m.flash = flashState{}
+	m.flash = flashState{id: m.flash.id}
 }
 
 func renderFlash(m Model) string {

@@ -87,6 +87,7 @@ func (t *torrentsModel) update(m *Model, msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.selectedIdx = selectedIndexForID(vis, selectedID)
 		}
 		m.errText = ""
+		m.validatePickerSource()
 		if len(t.torrents) == 0 {
 			t.detailRequest.invalidate()
 			t.detail = nil

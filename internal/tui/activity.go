@@ -22,7 +22,7 @@ func (m Model) activityIsQueue() bool {
 }
 
 func (m Model) hasActiveWork() bool {
-	return (m.bulk != nil && (m.bulk.Starting || (m.bulk.QueueID != 0 && !m.bulk.isFinished()))) || (m.download != nil && !m.download.IsTerminal())
+	return m.admission.InFlight || m.bulk.ownsAdmission() || (m.download != nil && !m.download.IsTerminal())
 }
 
 func activityBase(md mode) bool {
@@ -66,6 +66,8 @@ func renderActivity(m Model, width int) string {
 		default:
 			text = "Queue waiting"
 		}
+	} else if m.admission.InFlight {
+		text = "Starting download"
 	} else if d := m.download; d != nil {
 		text = activityDownloadStats(d.Status, d.Progress(), d.DownloadSpeed, d.TotalLength) + " · " + d.Filename
 		if m.observationFailed && !d.IsTerminal() {
@@ -106,22 +108,25 @@ func activityFooter(m Model, width int) string {
 	if m.mode == modeMain && m.batchMode {
 		return renderBatchFooter(defs, m, width)
 	}
-	filtered := make([]shortcutDef, 0, len(defs))
-	prefix := "? help"
-	if activityShortcutContext(m.mode) {
-		prefix = "a activity · " + prefix
-	}
+	var primary, filtered []shortcutDef
 	list := m.mode == modeMain || m.mode == modeSearch
-	if list {
-		prefix += " · ↑↓ move"
-	}
 	for _, def := range defs {
 		movement := list && (def.action == actionMoveUp || def.action == actionMoveDown || (def.action == "" && def.binding.Help().Desc == "move"))
-		if def.action != actionOpenActivity && def.action != actionToggleHelp && !movement {
+		if def.action == actionOpenActivity || def.action == actionToggleHelp {
+			primary = append(primary, def)
+		} else if !movement {
 			filtered = append(filtered, def)
 		}
 	}
-	return oneLine(prefix+" · "+renderShortcutFooter(filtered, m), width)
+	var parts []string
+	if len(primary) != 0 {
+		parts = append(parts, renderShortcutFooter(primary, m))
+	}
+	if list {
+		parts = append(parts, "↑↓ move")
+	}
+	parts = append(parts, renderShortcutFooter(filtered, m))
+	return oneLine(strings.Join(parts, " · "), width)
 }
 
 func renderBatchFooter(defs []shortcutDef, m Model, width int) string {

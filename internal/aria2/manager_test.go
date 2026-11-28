@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/cenkalti/rpc2"
 	"github.com/gorilla/websocket"
+	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/internal/download"
 	"github.com/m4rii0/rdtui/pkg/models"
 	"github.com/siku2/arigo"
@@ -226,8 +228,8 @@ func TestRPCAdapterGatedWriteInterruption(t *testing.T) {
 			}
 			select {
 			case <-gate.closed:
-			default:
-				t.Fatal("close returned without closing socket")
+			case <-ctx.Done():
+				t.Fatal("interruption did not close the socket")
 			}
 			select {
 			case err := <-callDone:
@@ -498,37 +500,6 @@ func (r *undeliverableShutdownRPC) Close() error {
 	return nil
 }
 
-func TestMapStatusUsesDownloadFileMetadata(t *testing.T) {
-	t.Parallel()
-
-	status := arigo.Status{
-		GID:             "gid-1",
-		Status:          arigo.DownloadStatus("complete"),
-		TotalLength:     2048,
-		CompletedLength: 2048,
-		DownloadSpeed:   512,
-		Connections:     4,
-		Dir:             "/tmp/downloads",
-		Files: []arigo.File{{
-			Path: "/tmp/downloads/movie.mkv",
-		}},
-	}
-
-	download := mapStatus(status)
-	if download.Status != "complete" {
-		t.Fatalf("status = %q, want complete", download.Status)
-	}
-	if download.Filename != "movie.mkv" {
-		t.Fatalf("filename = %q, want movie.mkv", download.Filename)
-	}
-	if download.FilePath != "/tmp/downloads/movie.mkv" {
-		t.Fatalf("filePath = %q", download.FilePath)
-	}
-	if download.Directory != "/tmp/downloads" {
-		t.Fatalf("directory = %q", download.Directory)
-	}
-}
-
 type fakeRPCClient struct {
 	versionErr     error
 	shutdownErr    error
@@ -598,14 +569,16 @@ type lifecycleRPC struct {
 	closeOnce sync.Once
 	proc      *fakeProcess
 	add       func() (arigo.GID, error)
+	options   *arigo.Options
 	status    func(string) (arigo.Status, error)
 	remove    func(string) error
 	adds      atomic.Int64
 	completed atomic.Int64
 }
 
-func (r *lifecycleRPC) AddURI([]string, *arigo.Options) (arigo.GID, error) {
+func (r *lifecycleRPC) AddURI(_ []string, options *arigo.Options) (arigo.GID, error) {
 	r.adds.Add(1)
+	r.options = options
 	defer r.completed.Add(1)
 	if r.add != nil {
 		return r.add()
@@ -781,8 +754,9 @@ func TestTransferContextCancelsOwnedGID(t *testing.T) {
 func TestAdmittedGIDSurvivesStatusError(t *testing.T) {
 	r := &lifecycleRPC{status: func(string) (arigo.Status, error) { return arigo.Status{}, io.EOF }}
 	m := runningManager(t, r)
-	started, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{URL: "https://example.com/file", Filename: "file", Dir: "/downloads"})
-	if err != nil || started.GID != "owned-gid" || started.Status != models.ManagedDownloadStatusWaiting || started.Filename != "file" || started.Directory != "/downloads" {
+	dir := t.TempDir()
+	started, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{URL: "https://example.com/file", Filename: "file", Dir: dir})
+	if err != nil || started.GID != "owned-gid" || started.Status != models.ManagedDownloadStatusWaiting || started.Filename != "file" || started.Directory != dir {
 		t.Fatalf("admitted identity lost: %+v, %v", started, err)
 	}
 	_, err = m.DownloadStatus(t.Context(), started.GID)
@@ -900,5 +874,211 @@ func TestStartConfirmedProcessExitIsBackendLost(t *testing.T) {
 	_, err = m.StartDownload(t.Context(), models.ManagedDownloadRequest{})
 	if !errors.Is(err, download.ErrBackendLost) {
 		t.Fatalf("restarted lost backend: %v", err)
+	}
+}
+
+func TestCoordinatorPublishesAdmissionBeforeAria2Progress(t *testing.T) {
+	queried, release := make(chan string, 1), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	r := &lifecycleRPC{status: func(gid string) (arigo.Status, error) {
+		queried <- gid
+		<-release
+		return arigo.Status{GID: gid, Status: "active", CompletedLength: 7}, nil
+	}}
+	m := runningManager(t, r)
+	c := app.NewDownloadCoordinator(t.Context(), m, t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	first, err := c.Start(ctx, "url", "one")
+	if err != nil || first.Snapshot.Download.Status != models.ManagedDownloadStatusWaiting {
+		t.Fatal(first, err)
+	}
+	current, ok := c.Current()
+	if !ok || current.Ref != first.Snapshot.Ref || current.Ref.GID != "owned-gid" {
+		t.Fatal(current)
+	}
+	type result struct {
+		snapshot app.DownloadSnapshot
+		err      error
+	}
+	progress := make(chan result, 1)
+	go func() {
+		s, err := c.Status(ctx, current.Ref)
+		progress <- result{s, err}
+	}()
+	select {
+	case gid := <-queried:
+		if gid != current.Ref.GID {
+			t.Fatal(gid)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	reused, err := c.Start(ctx, "other-url", "two")
+	if err != nil || !reused.Reused || reused.Snapshot.Ref != current.Ref || r.adds.Load() != 1 {
+		t.Fatal(reused, err)
+	}
+	resume()
+	observed := <-progress
+	if observed.err != nil || observed.snapshot.Ref != current.Ref || observed.snapshot.Download.CompletedLength != 7 {
+		t.Fatal(observed)
+	}
+	if err := c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAria2PublishesOnlyTheCompletedStagedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name, terminal, want string
+		replace, cancel      bool
+	}{
+		{name: "late collision", terminal: "complete", want: "old"},
+		{name: "confirmed replacement", terminal: "complete", replace: true, want: "new"},
+		{name: "failed replacement", terminal: "error", replace: true, want: "old"},
+		{name: "canceled before publication", terminal: "complete", replace: true, cancel: true, want: "old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			r := &lifecycleRPC{}
+			r.status = func(gid string) (arigo.Status, error) {
+				return arigo.Status{GID: gid, Status: arigo.DownloadStatus(tc.terminal),
+					Dir: r.options.Dir, Files: []arigo.File{{Path: filepath.Join(r.options.Dir, r.options.Out)}}}, nil
+			}
+			m := runningManager(t, r)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			final := filepath.Join(dir, "file")
+			d, err := m.StartDownload(ctx, models.ManagedDownloadRequest{URL: "url", Dir: dir, Filename: "file", Replace: tc.replace})
+			if err != nil || d.FilePath != final {
+				t.Fatal(d, err)
+			}
+			staged := filepath.Join(r.options.Dir, r.options.Out)
+			if staged == final || filepath.Dir(r.options.Dir) != dir || r.options.Continue {
+				t.Fatalf("aria2 options: %+v", r.options)
+			}
+			for path, contents := range map[string]string{final: "old", staged: "new", staged + ".aria2": "control"} {
+				if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.cancel {
+				cancel()
+			}
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					status, err := m.DownloadStatus(t.Context(), d.GID)
+					if err != nil || !status.IsTerminal() || status.IsComplete() != (tc.want == "new") ||
+						status.FilePath != final || status.Directory != dir || status.Filename != "file" {
+						t.Errorf("status=%+v err=%v", status, err)
+					}
+				})
+			}
+			wg.Wait()
+			if err := m.Shutdown(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(final)
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("got %q (%v), want %q", got, err, tc.want)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 {
+				t.Fatal(entries, err)
+			}
+		})
+	}
+}
+
+func TestAria2PublishesWithoutStatusCaller(t *testing.T) {
+	dir := t.TempDir()
+	r := &lifecycleRPC{}
+	r.status = func(gid string) (arigo.Status, error) {
+		err := os.WriteFile(filepath.Join(r.options.Dir, r.options.Out), []byte("downloaded"), 0o600)
+		return arigo.Status{GID: gid, Status: "complete"}, err
+	}
+	m := runningManager(t, r)
+	d, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{URL: "url", Dir: dir, Filename: "chosen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := filepath.Join(dir, "chosen")
+	select {
+	case <-m.transfers[d.GID].finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("backend did not publish without a status caller")
+	}
+	b, err := os.ReadFile(final)
+	if d.FilePath != final || err != nil || string(b) != "downloaded" {
+		t.Fatal(d, string(b), err)
+	}
+}
+
+type gatedKill struct {
+	*fakeProcess
+	kill func() error
+}
+
+func (p *gatedKill) Kill() error { return p.kill() }
+
+type gatedClose struct {
+	*fakeRPCClient
+	close func() error
+}
+
+func (r *gatedClose) Close() error { return r.close() }
+
+func TestShutdownWaitersHaveIndependentDeadlinesDuringInterruption(t *testing.T) {
+	for _, phase := range []string{"Kill", "Close"} {
+		t.Run(phase, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			gate := sync.OnceFunc(func() { close(entered); <-release })
+			var kills, closes atomic.Int32
+			proc := &gatedKill{fakeProcess: newFakeProcess()}
+			proc.kill = func() error {
+				kills.Add(1)
+				if phase == "Kill" {
+					gate()
+				}
+				return proc.fakeProcess.Kill()
+			}
+			rpc := &gatedClose{fakeRPCClient: &fakeRPCClient{}, close: func() error {
+				closes.Add(1)
+				if phase == "Close" {
+					gate()
+				}
+				return nil
+			}}
+			m := NewManager("")
+			reaped := make(chan error, 1)
+			m.process, m.rpc, m.waitDone = proc, rpc, reaped
+			m.wg.Go(func() { m.watchProcess(proc, reaped) })
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			first := make(chan error, 1)
+			go func() { first <- m.Shutdown(ctx) }()
+			<-entered
+			select {
+			case err := <-first:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("caller blocked in resource interruption")
+			}
+			if _, err := m.StartDownload(t.Context(), models.ManagedDownloadRequest{}); !errors.Is(err, download.ErrClosed) {
+				t.Fatal("admission still open", err)
+			}
+			second := make(chan error, 1)
+			go func() { second <- m.Shutdown(t.Context()) }()
+			unblock()
+			if err := <-second; err != nil || kills.Load() != 1 || closes.Load() != 1 {
+				t.Fatal(err, kills.Load(), closes.Load())
+			}
+		})
 	}
 }

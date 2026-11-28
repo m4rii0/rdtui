@@ -6,30 +6,150 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/m4rii0/rdtui/internal/app"
 	"github.com/m4rii0/rdtui/pkg/models"
 )
 
 // This fake deliberately has no authentication, configuration, or desktop API.
 type downloadOnlyFake struct {
-	url, filename string
-	ref           app.DownloadRef
+	prepared  app.PreparedDownload
+	overwrite bool
+	ref       app.DownloadRef
+	current   app.DownloadSnapshot
 }
 
 var _ DownloadService = (*downloadOnlyFake)(nil)
 
-func (f *downloadOnlyFake) Start(_ context.Context, url, filename string) (app.DownloadStart, error) {
-	f.url, f.filename = url, filename
-	return app.DownloadStart{Snapshot: app.DownloadSnapshot{Ref: f.ref, Download: models.ManagedDownload{GID: f.ref.GID, Filename: filename, Status: models.ManagedDownloadStatusActive}}}, nil
+func (f *downloadOnlyFake) StartPrepared(_ context.Context, p app.PreparedDownload, overwrite bool) (app.DownloadStart, error) {
+	f.prepared, f.overwrite = p, overwrite
+	if f.current.Ref == f.ref && !f.current.Download.IsTerminal() {
+		return app.DownloadStart{Snapshot: f.current, Reused: true}, nil
+	}
+	f.current = app.DownloadSnapshot{Ref: f.ref, Download: models.ManagedDownload{GID: f.ref.GID, Filename: p.Filename, Status: models.ManagedDownloadStatusActive}}
+	return app.DownloadStart{Snapshot: f.current}, nil
 }
 func (f *downloadOnlyFake) Status(_ context.Context, ref app.DownloadRef) (app.DownloadSnapshot, error) {
 	if ref != f.ref {
 		return app.DownloadSnapshot{}, errors.New("wrong reference")
 	}
-	return app.DownloadSnapshot{Ref: ref, Download: models.ManagedDownload{GID: ref.GID, Filename: f.filename, Status: models.ManagedDownloadStatusComplete}}, nil
+	f.current.Download.Status = models.ManagedDownloadStatusComplete
+	return f.current, nil
 }
 func (f *downloadOnlyFake) Current() (app.DownloadSnapshot, bool) {
-	return app.DownloadSnapshot{}, false
+	return f.current, f.current.Ref != (app.DownloadRef{})
+}
+
+type deleteRecorder struct {
+	bulkFileSelectionTestService
+	deleted string
+}
+
+func (s *deleteRecorder) DeleteTorrent(_ context.Context, id string) error {
+	s.deleted = id
+	return nil
+}
+
+func TestReopenedTransferDeletesItsAdmittedSource(t *testing.T) {
+	downloads := &downloadOnlyFake{ref: app.DownloadRef{Generation: 1, GID: "active"}}
+	torrents := &deleteRecorder{}
+	m := NewModel(Dependencies{Downloads: downloads, Torrents: torrents, Runtime: newTestRuntime(t),
+		PrepareDownload: func(_ context.Context, target models.DownloadTarget) (app.PreparedDownload, error) {
+			return app.PreparedDownload{URL: target.Link, Filename: target.Link, Path: "/chosen/" + target.Link}, nil
+		}})
+	for _, source := range []string{"A", "B"} {
+		m.mode = modeDetail
+		m.detail = &models.TorrentInfo{ID: source, Status: "downloaded", Links: []string{source}}
+		next, resolve := uxRune(m, 'd')
+		prepared, start := next.Update(resolve())
+		started, poll := prepared.Update(start())
+		m = started.(Model)
+		if m.mode != modeDownload || downloads.overwrite || downloads.prepared.Path != "/chosen/"+source || m.download.Filename != "A" {
+			t.Fatal("download request did not reopen the admitted transfer")
+		}
+		if source == "B" {
+			completed, _ := m.Update(poll())
+			m = completed.(Model)
+		}
+	}
+	m, _ = uxRune(m, 'x')
+	if m.mode != modeDelete {
+		t.Fatal("missing delete confirmation for known transfer")
+	}
+	_, cmd := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	cmd()
+	if torrents.deleted != "A" {
+		t.Fatalf("deleted torrent %q, want A", torrents.deleted)
+	}
+}
+
+func TestUnknownReusedReferenceInvalidatesDelete(t *testing.T) {
+	torrents := &deleteRecorder{}
+	m := NewModel(Dependencies{Torrents: torrents, Runtime: newTestRuntime(t)})
+	m.mode = modeDetail
+	ref := app.DownloadRef{Generation: 1, GID: "same"}
+	complete := models.ManagedDownloadStart{Download: models.ManagedDownload{GID: ref.GID, Status: models.ManagedDownloadStatusComplete}}
+	admitted, _ := m.Update(managedDownloadMsg{ref: ref, torrentID: "A", result: complete})
+	m, _ = uxRune(admitted.(Model), 'x')
+	if m.mode != modeDelete {
+		t.Fatal("missing original delete confirmation")
+	}
+	ref.Generation++
+	complete.Reused = true
+	m.showTransfer(ref, complete.Download)
+	m, cmd := uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd != nil || torrents.deleted != "" {
+		t.Fatal("expired confirmation can still delete")
+	}
+	reopened, _ := m.Update(managedDownloadMsg{ref: ref, torrentID: "B", result: complete})
+	m, cmd = uxRune(reopened.(Model), 'x')
+	if m.mode == modeDelete || cmd != nil || m.canDeleteManagedDownloadTorrent() {
+		t.Fatal("unknown transfer inherited a torrent source")
+	}
+}
+
+func TestStandaloneOverwriteWaitsForDialogAnswer(t *testing.T) {
+	for _, dialog := range []mode{modeSort, modeQuitConfirm} {
+		t.Run(string(dialog), func(t *testing.T) {
+			testStandaloneOverwriteAfterDialog(t, dialog)
+		})
+	}
+}
+
+func testStandaloneOverwriteAfterDialog(t *testing.T, dialog mode) {
+	t.Helper()
+	downloads := &downloadOnlyFake{ref: app.DownloadRef{Generation: 1, GID: "download"}}
+	p := app.PreparedDownload{URL: "resolved", Path: "/chosen/movie", Filename: "movie", Exists: true}
+	m := NewModel(Dependencies{Runtime: newTestRuntime(t), Downloads: downloads,
+		PrepareDownload: func(context.Context, models.DownloadTarget) (app.PreparedDownload, error) { return p, nil }})
+	m.torrents = []models.Torrent{{ID: "A", Status: "downloaded"}}
+	m.detail = &models.TorrentInfo{ID: "A", Status: "downloaded", Links: []string{"link"}}
+	m.mode = modeMain
+	m, prepare := uxRune(m, 'd')
+	if dialog == modeSort {
+		m, _ = uxRune(m, 'o')
+		m, _ = uxRune(m, 'k')
+	} else {
+		m, _ = uxRune(m, 'q')
+	}
+	want := sortChoices[m.sortCursor].column
+	updated, cmd := m.Update(prepare())
+	m = updated.(Model)
+	if cmd != nil || m.mode != dialog {
+		t.Fatal("preparation displaced dialog")
+	}
+	m, cmd = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	if dialog == modeSort && m.sortColumn != want {
+		t.Fatal("Enter did not apply sort")
+	}
+	if m.mode != modeOverwrite || cmd != nil || downloads.prepared != (app.PreparedDownload{}) {
+		t.Fatal("dialog answer did not reveal a separate overwrite prompt")
+	}
+	_, cmd = uxPress(m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	cmd()
+	if !downloads.overwrite || downloads.prepared != p {
+		t.Fatal("overwrite confirmation did not submit displayed destination")
+	}
 }
 
 // Missing download routing, bypassing preparation, or requiring a broad service
@@ -43,7 +163,7 @@ func TestDownloadFeatureNeedsOnlyDownloadDependencies(t *testing.T) {
 		return app.PreparedDownload{URL: "resolved", Filename: "safe.mkv", Path: "/chosen/safe.mkv", Exists: true, ExistingBytes: 8, RemoteBytes: 100}, nil
 	}})
 	m.mode, m.returnMode = modeDetail, modeDetail
-	cmd := m.resolveDownload(models.DownloadTarget{Link: "link"})
+	cmd := m.resolveDownload("source", models.DownloadTarget{Link: "link"})
 	updated, cmd := m.Update(cmd())
 	m = updated.(Model)
 	if cmd != nil || m.mode != modeOverwrite || m.pendingDownload.Path != "/chosen/safe.mkv" || m.pendingDownload.ExistingBytes != 8 || m.pendingDownload.RemoteBytes != 100 {
@@ -53,7 +173,7 @@ func TestDownloadFeatureNeedsOnlyDownloadDependencies(t *testing.T) {
 	m = updated.(Model)
 	updated, cmd = m.Update(cmd())
 	m = updated.(Model)
-	if f.url != "resolved" || f.filename != "safe.mkv" || m.mode != modeDownload || !strings.Contains(renderView(m), "safe.mkv") || cmd == nil {
+	if !f.overwrite || f.prepared.URL != "resolved" || f.prepared.Path != "/chosen/safe.mkv" || m.mode != modeDownload || !strings.Contains(renderView(m), "safe.mkv") || cmd == nil {
 		t.Fatal("download was not started/presented")
 	}
 	updated, cmd = m.Update(cmd())
@@ -64,7 +184,7 @@ func TestDownloadFeatureNeedsOnlyDownloadDependencies(t *testing.T) {
 }
 
 func TestManagedDownloadMsgEntersDownloadMode(t *testing.T) {
-	m := Model{runtime: newTestRuntime(t), returnMode: modeDetail}
+	m := Model{runtime: newTestRuntime(t), mode: modeDetail, returnMode: modeDetail}
 
 	updated, cmd := m.Update(managedDownloadMsg{result: models.ManagedDownloadStart{Download: models.ManagedDownload{GID: "gid-1", Filename: "movie.mkv", Status: models.ManagedDownloadStatusActive}}})
 	m = updated.(Model)

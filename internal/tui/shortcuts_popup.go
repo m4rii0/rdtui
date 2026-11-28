@@ -14,8 +14,8 @@ func overlayShortcutDefs(m Model) []shortcutDef {
 			shortcut(actionQuitConfirm, shortcutGroupActions, 0, []string{"y"}, "y", "quit"),
 			shortcut(actionQuitCancel, shortcutGroupNavigation, 1, []string{"n", "enter", "esc"}, "n/enter/esc", "stay"),
 		}
-	case modeSelectFiles:
-		return selectFilesShortcutDefs()
+	case modeSelectFiles, modeBulkSelectFiles, modeBulkFiles:
+		return selectionShortcutDefs("confirm")
 	case modeDelete:
 		return deletePopupShortcutDefs()
 	case modeChooseTarget:
@@ -24,22 +24,18 @@ func overlayShortcutDefs(m Model) []shortcutDef {
 		return overwriteShortcutDefs()
 	case modeShowURL:
 		return showURLShortcutDefs()
-	case modeBulkSelectFiles:
-		return bulkFileSelectionShortcutDefs()
 	case modeBulkOrder:
 		return bulkOrderShortcutDefs()
-	case modeBulkFiles:
-		return bulkFilesShortcutDefs()
 	case modeBulkConfirm:
 		return bulkConfirmShortcutDefs()
 	case modeBulkCleanup:
-		return bulkCleanupShortcutDefs()
+		return selectionShortcutDefs("delete")
 	default:
 		return nil
 	}
 }
 
-func selectFilesShortcutDefs() []shortcutDef {
+func selectionShortcutDefs(confirm string) []shortcutDef {
 	return []shortcutDef{
 		shortcut(actionMoveUp, shortcutGroupNavigation, 0, []string{"up", "k"}, "↑/k", "up").hiddenFromHelp().withFooter(false),
 		shortcut(actionMoveDown, shortcutGroupNavigation, 1, []string{"down", "j"}, "↓/j", "down").hiddenFromHelp().withFooter(false),
@@ -47,7 +43,7 @@ func selectFilesShortcutDefs() []shortcutDef {
 		shortcut(actionToggleSelection, shortcutGroupSelection, 10, []string{"space"}, "space", "toggle"),
 		shortcut(actionSelectAll, shortcutGroupSelection, 11, []string{"ctrl+a"}, "ctrl+a", "all"),
 		shortcut(actionClearSelection, shortcutGroupSelection, 12, []string{"ctrl+d"}, "ctrl+d", "clear"),
-		shortcut(actionPopupConfirm, shortcutGroupActions, 20, []string{"enter"}, "enter", "confirm"),
+		shortcut(actionPopupConfirm, shortcutGroupActions, 20, []string{"enter"}, "enter", confirm),
 		shortcut(actionPopupCancel, shortcutGroupNavigation, 21, []string{"esc"}, "esc", "cancel"),
 	}
 }
@@ -94,39 +90,9 @@ func bulkOrderShortcutDefs() []shortcutDef {
 	}
 }
 
-func bulkFileSelectionShortcutDefs() []shortcutDef {
-	return selectFilesShortcutDefs()
-}
-
-func bulkFilesShortcutDefs() []shortcutDef {
-	return []shortcutDef{
-		shortcut(actionMoveUp, shortcutGroupNavigation, 0, []string{"up", "k"}, "↑/k", "up").hiddenFromHelp().withFooter(false),
-		shortcut(actionMoveDown, shortcutGroupNavigation, 1, []string{"down", "j"}, "↓/j", "down").hiddenFromHelp().withFooter(false),
-		helpOnlyShortcut(shortcutGroupNavigation, 2, "↑↓ j/k", "move"),
-		shortcut(actionToggleSelection, shortcutGroupSelection, 10, []string{"space"}, "space", "toggle"),
-		shortcut(actionSelectAll, shortcutGroupSelection, 11, []string{"ctrl+a"}, "ctrl+a", "all"),
-		shortcut(actionClearSelection, shortcutGroupSelection, 12, []string{"ctrl+d"}, "ctrl+d", "clear"),
-		shortcut(actionPopupConfirm, shortcutGroupActions, 20, []string{"enter"}, "enter", "confirm"),
-		shortcut(actionPopupCancel, shortcutGroupNavigation, 21, []string{"esc"}, "esc", "cancel"),
-	}
-}
-
 func bulkConfirmShortcutDefs() []shortcutDef {
 	return []shortcutDef{
 		shortcut(actionPopupConfirm, shortcutGroupActions, 0, []string{"y", "enter"}, "y/enter", "download"),
 		shortcut(actionPopupCancel, shortcutGroupNavigation, 1, []string{"n", "esc"}, "n/esc", "cancel"),
-	}
-}
-
-func bulkCleanupShortcutDefs() []shortcutDef {
-	return []shortcutDef{
-		shortcut(actionMoveUp, shortcutGroupNavigation, 0, []string{"up", "k"}, "↑/k", "up").hiddenFromHelp().withFooter(false),
-		shortcut(actionMoveDown, shortcutGroupNavigation, 1, []string{"down", "j"}, "↓/j", "down").hiddenFromHelp().withFooter(false),
-		helpOnlyShortcut(shortcutGroupNavigation, 2, "↑↓ j/k", "move"),
-		shortcut(actionToggleSelection, shortcutGroupSelection, 10, []string{"space"}, "space", "toggle"),
-		shortcut(actionSelectAll, shortcutGroupSelection, 11, []string{"ctrl+a"}, "ctrl+a", "all"),
-		shortcut(actionClearSelection, shortcutGroupSelection, 12, []string{"ctrl+d"}, "ctrl+d", "clear"),
-		shortcut(actionPopupConfirm, shortcutGroupActions, 20, []string{"enter"}, "enter", "delete"),
-		shortcut(actionPopupCancel, shortcutGroupNavigation, 21, []string{"esc"}, "esc", "cancel"),
 	}
 }

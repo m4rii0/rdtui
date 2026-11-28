@@ -37,14 +37,12 @@ build:
 	$(GO) build $(LDFLAGS) -o $(BIN_PATH) $(CMD_DIR)
 
 build-all:
-	@mkdir -p $(BIN_DIR)
+	@mkdir -p "$(BIN_DIR)"
 	@printf '%s\n' 'Building for all platforms...'
-	GOOS=darwin GOARCH=amd64 $(GO) build $(LDFLAGS) -o $(BIN_DIR)/$(APP_NAME)-darwin-amd64 $(CMD_DIR)
-	GOOS=darwin GOARCH=arm64 $(GO) build $(LDFLAGS) -o $(BIN_DIR)/$(APP_NAME)-darwin-arm64 $(CMD_DIR)
-	GOOS=linux GOARCH=amd64 $(GO) build $(LDFLAGS) -o $(BIN_DIR)/$(APP_NAME)-linux-amd64 $(CMD_DIR)
-	GOOS=linux GOARCH=arm64 $(GO) build $(LDFLAGS) -o $(BIN_DIR)/$(APP_NAME)-linux-arm64 $(CMD_DIR)
-	GOOS=windows GOARCH=amd64 $(GO) build $(LDFLAGS) -o $(BIN_DIR)/$(APP_NAME)-windows-amd64.exe $(CMD_DIR)
-	GOOS=windows GOARCH=arm64 $(GO) build $(LDFLAGS) -o $(BIN_DIR)/$(APP_NAME)-windows-arm64.exe $(CMD_DIR)
+	@set -e; while read -r os arch suffix; do \
+		GOOS="$$os" GOARCH="$$arch" $(GO) build $(LDFLAGS) \
+			-o "$(BIN_DIR)/$(APP_NAME)-$$suffix" $(CMD_DIR); \
+	done < internal/update/targets.txt
 	@printf '%s\n' 'Done. Binaries in $(BIN_DIR)/'
 
 run:

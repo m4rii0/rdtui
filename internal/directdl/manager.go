@@ -92,7 +92,15 @@ func (m *Manager) StartDownload(transferCtx context.Context, req models.ManagedD
 	m.wg.Go(func() {
 		defer close(workerDone)
 		defer cancel()
-		m.runDownload(ctx, state)
+		if err := m.runDownload(ctx, state, req.Replace); err != nil {
+			state.fail(err)
+			return
+		}
+		state.update(func(d *models.ManagedDownload) {
+			d.TotalLength = d.CompletedLength
+			d.DownloadSpeed = 0
+			d.Status = models.ManagedDownloadStatusComplete
+		})
 	})
 	m.wg.Go(func() {
 		select {
@@ -135,30 +143,30 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	}
 }
 
-func (m *Manager) runDownload(ctx context.Context, state *downloadState) {
+func (m *Manager) runDownload(ctx context.Context, state *downloadState, replace bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, state.snapshot().URL, nil)
 	if err != nil {
-		state.fail(err)
-		return
+		return err
 	}
 
 	resp, err := m.client.Do(req)
 	if err != nil {
-		state.fail(err)
-		return
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		state.fail(fmt.Errorf("download request failed: %s", resp.Status))
-		return
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" {
+		return fmt.Errorf("expected a full HTTP 200 response, got %s (Content-Range: %q)", resp.Status, resp.Header.Get("Content-Range"))
 	}
 
-	filePath := state.snapshot().FilePath
-	file, err := os.Create(filePath)
+	dest, err := download.StageDestination(state.snapshot().FilePath, replace)
 	if err != nil {
-		state.fail(fmt.Errorf("create download file: %w", err))
-		return
+		return fmt.Errorf("stage download: %w", err)
+	}
+	defer func() { _ = dest.Cleanup() }()
+	file, err := os.Create(dest.Path())
+	if err != nil {
+		return fmt.Errorf("create download file: %w", err)
 	}
 	// Best-effort cleanup on error; successful downloads check Close below.
 	defer func() { _ = file.Close() }()
@@ -177,8 +185,7 @@ func (m *Manager) runDownload(ctx context.Context, state *downloadState) {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, err := file.Write(buf[:n]); err != nil {
-				state.fail(fmt.Errorf("write download file: %w", err))
-				return
+				return fmt.Errorf("write download file: %w", err)
 			}
 			windowBytes += int64(n)
 			now := time.Now()
@@ -199,20 +206,17 @@ func (m *Manager) runDownload(ctx context.Context, state *downloadState) {
 		}
 		if readErr == io.EOF {
 			if err := file.Close(); err != nil {
-				state.fail(fmt.Errorf("close download file: %w", err))
-				return
+				return fmt.Errorf("close download file: %w", err)
 			}
-			state.update(func(download *models.ManagedDownload) {
-				if download.TotalLength == 0 {
-					download.TotalLength = download.CompletedLength
-				}
-				download.DownloadSpeed = 0
-				download.Status = models.ManagedDownloadStatusComplete
-			})
-			return
+			if resp.ContentLength >= 0 && state.snapshot().CompletedLength != resp.ContentLength {
+				return fmt.Errorf("download length differs from Content-Length %d", resp.ContentLength)
+			}
+			if err := m.ctx.Err(); err != nil {
+				return err
+			}
+			return dest.Publish(ctx)
 		}
-		state.fail(fmt.Errorf("read download body: %w", readErr))
-		return
+		return fmt.Errorf("read download body: %w", readErr)
 	}
 }
 
