@@ -1,11 +1,12 @@
 {
-  "version": 1,
   "skills": {
     "use-modern-go": {
-      "source": "JetBrains/go-modern-guidelines",
-      "sourceType": "github",
+      "commit": "155dc7ca10da5e1f6c841503086957b1b37f5815",
+      "computedHash": "5e6931a904e875288ded4f015ded45ccbeb854558686a729eb07f904b15e8109",
       "skillPath": "plugin/skills/use-modern-go/SKILL.md",
-      "computedHash": "c308fc949fc8a369b5ea0f2d57072789eda8d05f420b972c67576b285b7ba539"
+      "source": "JetBrains/go-modern-guidelines",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }
