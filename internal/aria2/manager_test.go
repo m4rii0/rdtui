@@ -168,10 +168,10 @@ func TestRPCAdapterGatedWriteInterruption(t *testing.T) {
 			rpc, gate := blockedProductionRPC(t)
 			m := NewManager("")
 			proc := newFakeProcess()
-			waitDone := make(chan error, 1)
-			m.rpc, m.process, m.waitDone = rpc, proc, waitDone
+			exit := newProcessExit()
+			m.rpc, m.process, m.exit = rpc, proc, exit
 			m.mu.Lock()
-			m.wg.Go(func() { m.watchProcess(proc, waitDone) })
+			m.wg.Go(func() { m.watchProcess(proc, exit) })
 			m.mu.Unlock()
 			callDone := make(chan error, 1)
 			finished := make(chan struct{})
@@ -410,7 +410,7 @@ func TestWaitForReadyRetriesUntilVersionSucceeds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	client, err := m.waitForReady(ctx, websocketURL(6800), "secret", make(chan error))
+	client, err := m.waitForReady(ctx, websocketURL(6800), "secret", newProcessExit())
 	if err != nil {
 		t.Fatalf("waitForReady() error = %v", err)
 	}
@@ -430,14 +430,13 @@ func TestWaitForReadyFailsWhenProcessExits(t *testing.T) {
 		return nil, errors.New("dial failed")
 	}
 	m.startupPollInterval = time.Millisecond
-	waitDone := make(chan error, 1)
-	waitDone <- errors.New("bind failed")
-	close(waitDone)
+	exit := newProcessExit()
+	exit.finish(errors.New("bind failed"))
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	_, err := m.waitForReady(ctx, websocketURL(6800), "secret", waitDone)
+	_, err := m.waitForReady(ctx, websocketURL(6800), "secret", exit)
 	if err == nil || !strings.Contains(err.Error(), "bind failed") {
 		t.Fatalf("waitForReady() error = %v, want bind failure", err)
 	}
@@ -553,10 +552,10 @@ func runningManager(t *testing.T, r *lifecycleRPC) *Manager {
 	m := NewManager("definitely-missing-aria2c-binary")
 	r.closed = make(chan struct{})
 	r.proc = newFakeProcess()
-	waitDone := make(chan error, 1)
-	m.rpc, m.process, m.waitDone = r, r.proc, waitDone
+	exit := newProcessExit()
+	m.rpc, m.process, m.exit = r, r.proc, exit
 	m.mu.Lock()
-	m.wg.Go(func() { m.watchProcess(r.proc, waitDone) })
+	m.wg.Go(func() { m.watchProcess(r.proc, exit) })
 	m.mu.Unlock()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -625,7 +624,9 @@ func TestConcurrentShutdown(t *testing.T) {
 	if acceptedWorkers != completedWorkers {
 		t.Fatal("shutdown left admitted work")
 	}
-	<-result
+	if err := <-result; !errors.Is(err, download.ErrUncertainStart) {
+		t.Fatalf("interrupted start: %v", err)
+	}
 }
 
 func TestShutdownDeadlineCanBeRetried(t *testing.T) {
@@ -637,13 +638,16 @@ func TestShutdownDeadlineCanBeRetried(t *testing.T) {
 	}
 	_, startErr := m.StartDownload(t.Context(), models.ManagedDownloadRequest{})
 	release()
-	<-result
+	interruptedErr := <-result
 	secondCloseErr := m.Shutdown(t.Context())
 	if secondCloseErr != nil {
 		t.Fatal(secondCloseErr)
 	}
 	if !errors.Is(startErr, download.ErrClosed) {
 		t.Fatalf("late start: %v", startErr)
+	}
+	if !errors.Is(interruptedErr, download.ErrUncertainStart) {
+		t.Fatalf("interrupted start: %v", interruptedErr)
 	}
 }
 
@@ -803,11 +807,13 @@ func TestStartShutdownInterruptsStartupDial(t *testing.T) {
 	case <-interrupted:
 	case <-time.After(time.Second):
 		cancel()
-		<-result
+		startErr := <-result
 		_ = m.Shutdown(t.Context())
-		t.Fatal("shutdown did not cancel startup dial")
+		t.Fatalf("shutdown did not cancel startup dial: %v", startErr)
 	}
-	<-result
+	if err := <-result; err == nil {
+		t.Fatal("interrupted start succeeded")
+	}
 	if err := m.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -1201,9 +1207,9 @@ func TestShutdownWaitersHaveIndependentDeadlinesDuringInterruption(t *testing.T)
 				return nil
 			}}
 			m := NewManager("")
-			reaped := make(chan error, 1)
-			m.process, m.rpc, m.waitDone = proc, rpc, reaped
-			m.wg.Go(func() { m.watchProcess(proc, reaped) })
+			exit := newProcessExit()
+			m.process, m.rpc, m.exit = proc, rpc, exit
+			m.wg.Go(func() { m.watchProcess(proc, exit) })
 			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 			defer cancel()
 			first := make(chan error, 1)

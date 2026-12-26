@@ -179,15 +179,18 @@ func TestClipboardDistinguishesMissingFromFailedHelpers(t *testing.T) {
 
 func TestLegacyDesktopHelperHasFiniteBudget(t *testing.T) {
 	entered, release := gatedDesktopHelper(t, "wl-copy")
-	result := make(chan error, 1)
-	t.Cleanup(func() { release(); <-result })
-	go func() { _, err := download.CopyURL("https://example.invalid/fixture"); result <- err }()
+	result, joined := make(chan error, 1), make(chan struct{})
+	t.Cleanup(func() { release(); <-joined })
+	go func() {
+		defer close(joined)
+		_, err := download.CopyURL("https://example.invalid/fixture")
+		result <- err
+	}()
 	pid := entered()
 	guard, cancel := context.WithTimeout(t.Context(), 7*time.Second)
 	defer cancel()
 	select {
 	case err := <-result:
-		result <- err // cleanup joins both the RED and GREEN path
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("lost helper timeout: %v", err)
 		}

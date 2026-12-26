@@ -74,7 +74,7 @@ type Manager struct {
 	binaryPath string
 	rpc        rpcClient
 	process    process
-	waitDone   chan error
+	exit       *processExit
 	lastExit   error
 
 	dial                rpcDialFunc
@@ -83,6 +83,29 @@ type Manager struct {
 	makeSecret          func() (string, error)
 	startupTimeout      time.Duration
 	startupPollInterval time.Duration
+}
+
+// processExit reports the end of one owned process to any number of waiters.
+type processExit struct {
+	done chan struct{}
+	err  error // Set before done closes; read only after it.
+}
+
+func newProcessExit() *processExit {
+	return &processExit{done: make(chan struct{})}
+}
+
+func (e *processExit) finish(err error) {
+	e.err = err
+	close(e.done)
+}
+
+// Done is closed once the process is reaped. It is nil without a process.
+func (e *processExit) Done() <-chan struct{} {
+	if e == nil {
+		return nil
+	}
+	return e.done
 }
 
 type stagedDestination interface {
@@ -102,7 +125,7 @@ type transfer struct {
 	req       models.ManagedDownloadRequest
 	dest      stagedDestination
 	gid       string
-	reaped    <-chan error
+	reaped    <-chan struct{}
 	uncertain bool
 
 	// Closing finished publishes the immutable terminal result.
@@ -192,7 +215,7 @@ func (m *Manager) startTransfer(ctx context.Context, req models.ManagedDownloadR
 		return models.ManagedDownload{}, err
 	}
 	t.adding = rpc != nil
-	t.reaped = m.waitDone
+	t.reaped = m.exit.Done()
 	loss := m.backendLossLocked()
 	m.mu.Unlock()
 	if rpc == nil {
@@ -424,8 +447,7 @@ func (m *Manager) DownloadStatus(ctx context.Context, gid string) (models.Manage
 	var observed models.ManagedDownload
 	var err error
 	for {
-		var done, finished <-chan struct{}
-		var reaped <-chan error
+		var done, finished, reaped <-chan struct{}
 		switch {
 		case t != nil && t.terminal.IsTerminal():
 			terminal, loss := t.terminal, m.backendLossLocked()
@@ -531,13 +553,13 @@ func (m *Manager) beginShutdownLocked() {
 			t.cancelPublish()
 		}
 	}
-	rpc, proc, waitDone := m.rpc, m.process, m.waitDone
+	rpc, proc, exit := m.rpc, m.process, m.exit
 	// The process is exclusively owned; transport interruption and process
 	// termination must each proceed even if the other side is blocked.
 	if proc != nil {
 		m.wg.Go(func() {
 			_ = proc.Kill()
-			<-waitDone
+			<-exit.Done()
 		})
 	}
 	if rpc != nil {
@@ -621,7 +643,7 @@ func (m *Manager) startOnce(ctx context.Context, binaryPath string) error {
 		return fmt.Errorf("start aria2c: %w", err)
 	}
 	proc = &startedProcess{process: proc, stop: sync.OnceValue(proc.Kill)}
-	waitDone := make(chan error, 1)
+	exit := newProcessExit()
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
@@ -630,13 +652,13 @@ func (m *Manager) startOnce(ctx context.Context, binaryPath string) error {
 		return download.ErrClosed
 	}
 	m.process = proc
-	m.waitDone = waitDone
+	m.exit = exit
 	m.lastExit = nil
-	m.wg.Go(func() { m.watchProcess(proc, waitDone) })
+	m.wg.Go(func() { m.watchProcess(proc, exit) })
 	m.mu.Unlock()
 	if ctx.Err() != nil || m.ctx.Err() != nil {
 		_ = proc.Kill()
-		<-waitDone
+		<-exit.Done()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -647,10 +669,10 @@ func (m *Manager) startOnce(ctx context.Context, binaryPath string) error {
 	defer cancel()
 	stopStartup := context.AfterFunc(readyCtx, func() { _ = proc.Kill() })
 	defer stopStartup()
-	rpc, err := m.waitForReady(readyCtx, websocketURL(port), secret, waitDone)
+	rpc, err := m.waitForReady(readyCtx, websocketURL(port), secret, exit)
 	if err != nil {
 		_ = proc.Kill()
-		<-waitDone
+		<-exit.Done()
 		return err
 	}
 
@@ -664,7 +686,7 @@ func (m *Manager) startOnce(ctx context.Context, binaryPath string) error {
 		}
 		m.mu.Unlock()
 		_ = proc.Kill()
-		<-waitDone
+		<-exit.Done()
 		_ = rpc.Close()
 		return err
 	}
@@ -673,7 +695,7 @@ func (m *Manager) startOnce(ctx context.Context, binaryPath string) error {
 	return nil
 }
 
-func (m *Manager) watchProcess(proc process, waitDone chan error) {
+func (m *Manager) watchProcess(proc process, exit *processExit) {
 	err := proc.Wait()
 	var rpc rpcClient
 	m.mu.Lock()
@@ -688,18 +710,17 @@ func (m *Manager) watchProcess(proc process, waitDone chan error) {
 		}
 		m.rpc = nil
 		m.process = nil
-		m.waitDone = nil
+		m.exit = nil
 		m.lastExit = err
 	}
 	m.mu.Unlock()
-	waitDone <- err
-	close(waitDone)
+	exit.finish(err)
 	if rpc != nil {
 		_ = rpc.Close()
 	}
 }
 
-func (m *Manager) waitForReady(ctx context.Context, wsURL string, secret string, waitDone <-chan error) (rpcClient, error) {
+func (m *Manager) waitForReady(ctx context.Context, wsURL string, secret string, exit *processExit) (rpcClient, error) {
 	ticker := time.NewTicker(m.startupPollInterval)
 	defer ticker.Stop()
 
@@ -738,7 +759,8 @@ func (m *Manager) waitForReady(ctx context.Context, wsURL string, secret string,
 		}
 
 		select {
-		case err := <-waitDone:
+		case <-exit.Done():
+			err := exit.err
 			if err == nil {
 				err = ErrProcessExited
 			}

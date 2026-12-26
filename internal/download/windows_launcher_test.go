@@ -143,14 +143,17 @@ func TestWindowsDesktopHelperCancellationReapsOwnedChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- runHelper(ctx, cmd) }()
+	done, joined := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(joined)
+		done <- runHelper(ctx, cmd)
+	}()
 	t.Cleanup(func() {
 		cancel()
 		cleanup, stop := context.WithTimeout(context.Background(), time.Second)
 		defer stop()
 		select {
-		case <-done:
+		case <-joined:
 		case <-cleanup.Done():
 			t.Error("owned desktop child failed to stop")
 		}
@@ -176,7 +179,6 @@ func TestWindowsDesktopHelperCancellationReapsOwnedChild(t *testing.T) {
 	cancel()
 	select {
 	case err := <-done:
-		done <- err // cleanup also joins the early-failure path
 		// Run joins Wait, which populates ProcessState on both Unix and Windows.
 		if !errors.Is(err, context.Canceled) || cmd.ProcessState == nil || cmd.ProcessState.Success() {
 			t.Fatalf("helper cancellation was not reaped: %v, %v", err, cmd.ProcessState)
