@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -268,17 +270,76 @@ type filterResult struct {
 	indices []int
 }
 
+// filterTorrentsWithMatches keeps the torrents that match every
+// whitespace-separated term of query, in their original order.
 func filterTorrentsWithMatches(torrents []models.Torrent, query string) []filterResult {
 	source := make([]string, len(torrents))
 	for i, t := range torrents {
 		source[i] = torrentMatchString(t)
 	}
-	matches := fuzzy.Find(query, source)
-	result := make([]filterResult, len(matches))
-	for i, match := range matches {
-		result[i] = filterResult{torrent: torrents[match.Index], indices: match.MatchedIndexes}
+	terms := strings.Fields(query)
+	matchedTerms := make([]int, len(torrents))
+	indices := make([][]int, len(torrents))
+	for _, term := range terms {
+		if !strings.ContainsFunc(term, unicode.IsLetter) {
+			for i, text := range source {
+				if found := literalMatchIndices(text, term); len(found) > 0 {
+					matchedTerms[i]++
+					indices[i] = append(indices[i], found...)
+				}
+			}
+			continue
+		}
+		for _, match := range fuzzy.Find(term, source) {
+			matchedTerms[match.Index]++
+			indices[match.Index] = append(indices[match.Index], match.MatchedIndexes...)
+		}
+	}
+	result := make([]filterResult, 0, len(torrents))
+	for i, t := range torrents {
+		if matchedTerms[i] != len(terms) {
+			continue
+		}
+		slices.Sort(indices[i])
+		merged := joinAdjacentMatches(source[i], slices.Compact(indices[i]))
+		result = append(result, filterResult{torrent: t, indices: merged})
 	}
 	return result
+}
+
+// joinAdjacentMatches adds the single space between two matched runes, so a
+// phrase typed as several terms is highlighted without gaps.
+func joinAdjacentMatches(text string, indices []int) []int {
+	joined := make([]int, 0, len(indices))
+	for i, index := range indices {
+		if i > 0 {
+			_, size := utf8.DecodeRuneInString(text[indices[i-1]:])
+			if space := indices[i-1] + size; space+1 == index && text[space] == ' ' {
+				joined = append(joined, space)
+			}
+		}
+		joined = append(joined, index)
+	}
+	return joined
+}
+
+// literalMatchIndices returns the byte offset of each rune in every occurrence
+// of term. Dates, times, and numbers use it because their characters appear
+// scattered through almost every row, so a fuzzy match would accept nearly all
+// of them. A term has no spaces, so an occurrence never spans two fields.
+func literalMatchIndices(text, term string) []int {
+	var indices []int
+	for start := 0; ; {
+		offset := strings.Index(text[start:], term)
+		if offset < 0 {
+			return indices
+		}
+		start += offset
+		for i := range term {
+			indices = append(indices, start+i)
+		}
+		start += len(term)
+	}
 }
 
 func (m Model) visibleTorrents() []models.Torrent {

@@ -261,7 +261,7 @@ Key bindings (main view):
 - `j` / `k`: move between torrents
 - `Home` / `End`: first / last visible torrent; `PgUp` / `PgDn`: move one visible page
 - `enter`: open torrent detail view
-- `/`: search and filter torrents (fuzzy match)
+- `/`: search and filter torrents. Terms with letters use fuzzy matching; dates, times and numbers such as `26/12` must appear exactly. Separate terms with spaces to require all of them, for example `debian 26/12`
 - `r`: refresh torrents
 - `m`: add a magnet link
 - `u`: add a remote `.torrent` URL

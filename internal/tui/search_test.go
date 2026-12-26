@@ -354,6 +354,66 @@ func TestFilterTorrentsWithMatches(t *testing.T) {
 	}
 }
 
+func TestFilterTorrentsTerms(t *testing.T) {
+	added := func(day, hour, minute int) time.Time {
+		return time.Date(2026, 12, day, hour, minute, 0, 0, time.Local)
+	}
+	torrents := []models.Torrent{
+		{ID: "fedora", Filename: "Fedora.Workstation.42.x86_64.iso", Status: "downloading", Progress: 67.3, Added: added(26, 7, 52)},
+		{ID: "manjaro", Filename: "Manjaro.KDE.25.0.1-250316.Linux612.iso", Status: "downloaded", Progress: 100, Added: added(24, 15, 16)},
+		{ID: "debian-old", Filename: "Debian.12.9.0.amd64.DVD-2.iso", Status: "downloaded", Progress: 100, Added: added(22, 1, 31)},
+		{ID: "debian-new", Filename: "Debian.12.9.0.amd64.DVD-1.iso", Status: "downloaded", Progress: 100, Added: added(26, 12, 22)},
+		{ID: "movie", Filename: "Película.1080p.mkv", Status: "downloaded", Progress: 100, Added: added(10, 8, 0)},
+	}
+
+	tests := []struct {
+		query string
+		want  []string
+	}{
+		{"26/12", []string{"fedora", "debian-new"}},
+		{"26/12/2026", []string{"fedora", "debian-new"}},
+		{"15:16", []string{"manjaro"}},
+		{"1080", []string{"movie"}},
+		{"27/12", nil},
+		{"dbian", []string{"debian-old", "debian-new"}},
+		{"debian 26/12", []string{"debian-new"}},
+		{"26/12 debian", []string{"debian-new"}},
+		{"manjaro 26/12", nil},
+		{" 26/12 ", []string{"fedora", "debian-new"}},
+		{" ", []string{"fedora", "manjaro", "debian-old", "debian-new", "movie"}},
+	}
+	for _, tt := range tests {
+		var got []string
+		for _, r := range filterTorrentsWithMatches(torrents, tt.query) {
+			got = append(got, r.torrent.ID)
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("filter %q = %v, want %v", tt.query, got, tt.want)
+		}
+	}
+}
+
+func TestFilterTermsHighlightTheirOwnFields(t *testing.T) {
+	torrent := models.Torrent{
+		Filename: "Película 26 ñu.mkv",
+		Status:   "downloaded",
+		Added:    time.Date(2026, 12, 26, 7, 52, 0, 0, time.Local),
+	}
+	// The date term comes first, so the merged indices must be reordered.
+	results := filterTorrentsWithMatches([]models.Torrent{torrent}, "26/12 ñu")
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1", len(results))
+	}
+	fm := fieldMatchIndices(torrent, results[0].indices)
+	if want := []int{0, 1, 2, 3, 4}; !slices.Equal(fm[colAdded], want) {
+		t.Errorf("date indices = %v, want %v", fm[colAdded], want)
+	}
+	nameStart := strings.Index(torrent.Filename, "ñu")
+	if want := []int{nameStart, nameStart + len("ñ")}; !slices.Equal(fm[colName], want) {
+		t.Errorf("name indices = %v, want %v", fm[colName], want)
+	}
+}
+
 func TestSelectedSearchMatchDoesNotLeakANSICodes(t *testing.T) {
 	torrent := models.Torrent{
 		ID:       "1",
